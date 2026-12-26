@@ -233,8 +233,8 @@ public final class MusicLoginActivity extends Activity {
                 u.displayName()));
         logoutButton.setOnClickListener(v -> {
             Executors.newSingleThreadExecutor().execute(() -> {
-                app.auth.logout();
-                runOnUiThread(this::showLoginForm);
+                try { app.auth.logout(); } finally { app.refreshDataSourceAuth(); }
+                runOnUiThread(() -> { if (!isFinishing() && !isDestroyed()) showLoginForm(); });
             });
         });
     }

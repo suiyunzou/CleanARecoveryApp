@@ -93,12 +93,12 @@ public final class WechatDirectoryScannerAlgorithm implements RecoveryAlgorithm 
         }
 
         String normCanon = normalize(canon);
-        if (isWechatMediaDir(normCanon)) {
+        boolean insideWechat = isWechatBasePath(normCanon);
+        if (insideWechat && isWechatMediaDir(normCanon)) {
             walkMediaFiles(dir, context, callback, processed);
             return;
         }
 
-        boolean insideWechat = isWechatBasePath(normCanon);
         // Outside a known WeChat subtree we still need a general descent so that
         // nested paths like /Android/data/com.tencent.mm/MicroMsg are reached,
         // but bound the depth to keep the scan affordable. Once inside a WeChat
@@ -129,7 +129,10 @@ public final class WechatDirectoryScannerAlgorithm implements RecoveryAlgorithm 
         for (File child : children) {
             if (callback.isCancelled()) return;
             if (child.isDirectory()) {
-                walkMediaFiles(child, context, callback, processed);
+                String path = canonicalPath(child);
+                if (isWechatBasePath(normalize(path)) && visitedDirs.add(path)) {
+                    walkMediaFiles(child, context, callback, processed);
+                }
             } else if (child.isFile() && child.canRead() && child.length() > 1L) {
                 processed[0]++;
                 if (processed[0] % 25 == 0) {
@@ -141,10 +144,10 @@ public final class WechatDirectoryScannerAlgorithm implements RecoveryAlgorithm 
     }
 
     private void tryEmitWechatFile(File file, AlgorithmContext context, AlgorithmCallback callback) {
-        RecoveryType fileType = classifyForType(context.type, file);
-        if (fileType == null) return;
+        if (context.type != null && classifyForType(context.type, file) == null) return;
 
         String path = file.getAbsolutePath();
+        if (!path.equals(canonicalPath(file))) return;
         String quickHash = quickPathHash(path);
         if (!emittedHashes.add(quickHash)) return;
 

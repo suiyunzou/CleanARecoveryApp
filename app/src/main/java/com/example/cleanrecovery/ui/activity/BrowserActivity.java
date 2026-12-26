@@ -53,13 +53,9 @@ import android.widget.TextView;
 import com.example.cleanrecovery.ui.widget.GlassToast;
 
 import com.example.cleanrecovery.R;
-import com.example.cleanrecovery.background.BackgroundDownloadService;
-import com.example.cleanrecovery.background.DownloadQueueManager;
+import com.example.cleanrecovery.ui.browser.BrowserFileDownloads;
+import com.example.cleanrecovery.ui.browser.BrowserDataCleaner;
 import com.example.cleanrecovery.download.DownloadProgressCallback;
-import com.example.cleanrecovery.download.UniversalDownloadManager;
-import com.example.cleanrecovery.extractor.MediaSniffer;
-import com.example.cleanrecovery.proxy.ProxyActivity;
-import com.example.cleanrecovery.proxy.ProxyRouter;
 import com.example.cleanrecovery.ui.feed.VideoFeedActivity;
 import com.example.cleanrecovery.ui.browser.AdBlockRuleLoader;
 import com.example.cleanrecovery.ui.browser.AdFilterEngine;
@@ -70,7 +66,10 @@ import com.example.cleanrecovery.ui.browser.BrowserBottomMenu;
 import com.example.cleanrecovery.ui.browser.NavigationGuard;
 import com.example.cleanrecovery.ui.browser.PageClickCollector;
 import com.example.cleanrecovery.ui.browser.BrowserPrefs;
+import com.example.cleanrecovery.ui.browser.BrowserStartPage;
 import com.example.cleanrecovery.ui.browser.BrowserWebView;
+import com.example.cleanrecovery.ui.browser.BrowserVideoSources;
+import com.example.cleanrecovery.ui.browser.BrowserPageRetention;
 import com.example.cleanrecovery.ui.browser.BrowserReader;
 import com.example.cleanrecovery.ui.browser.BrowserPasswordStore;
 import com.example.cleanrecovery.ui.browser.BrowserUserScripts;
@@ -87,7 +86,6 @@ import com.example.cleanrecovery.ui.browser.ViaUi;
 import com.example.cleanrecovery.ui.browser.ViaAddressResolver;
 import com.example.cleanrecovery.ui.browser.ViaSnifferStateMachine;
 import com.example.cleanrecovery.ui.widget.SystemUiHelper;
-import com.example.cleanrecovery.util.FaviconFetcher;
 import com.google.android.material.snackbar.Snackbar;
 import com.google.zxing.integration.android.IntentIntegrator;
 import com.google.zxing.integration.android.IntentResult;
@@ -125,12 +123,16 @@ public final class BrowserActivity extends Activity {
     private static final int REQ_BOOKMARKS = 1002;
     private static final int REQ_HISTORY = 1003;
     private static final int REQ_SETTINGS = 1004;
-    private static final int REQ_PROXY = 1005;
     private static final int REQ_OFFLINE = 1006;
     private static final int REQ_SNIFFER = 1007;
     private static final int REQ_SITE_SETTINGS = 1008;
     private static final int REQ_AI_EXPORT = 1009;
     private static final int REQ_SCRIPT_SETTINGS = 1010;
+    private static final int REQ_PAGE_FILE = 1011;
+    private WebView uploadOwner;
+    private int uploadGeneration;
+    private boolean uploadPickerOpen;
+    private android.webkit.ValueCallback<Uri[]> uploadResult;
     private String scriptsBeforeEditing;
     private String pendingAiExport;
     private android.app.Dialog aiChatDialog;
@@ -178,14 +180,11 @@ public final class BrowserActivity extends Activity {
     private Snackbar popupPrompt;
     private Runnable cancelPopupRequest;
     private EditText homeSearch;
-    private LinearLayout homeSearchEngineRow;
     private LinearLayout bottomSearchEngineRow;
     private View searchToolbarContainer;
     private HorizontalScrollView searchToolbarScroll;
     private LinearLayout searchToolbarChips;
-    private int activeSearchEngine = -1;
-    private boolean showSearchEngineSwitcher;
-    private String lastSearchQuery = "";
+    private int searchToolbarVersion;
     private boolean addressBarEditing;
     private boolean searchImeWasVisible;
     private boolean endingSearchInput;
@@ -197,14 +196,16 @@ public final class BrowserActivity extends Activity {
     private ImageButton menuButton;
     private TextView tabBadge;
     private ProgressBar progressbar;
-    private ScrollView homeScroll;
-    private WebView homeCustomWeb;
-    private String homeCustomHtml = "";
-    private ImageView homeLogo;
+    private ViewGroup homeScroll;
+    private BrowserStartPage startPage;
     private GridLayout homeGrid;
-    private ImageButton homeAddButton;
+    private int homeGridGeneration;
 
     private final TabManager tabs = new TabManager();
+    private BrowserPageRetention retention;
+    private final Map<Integer, BrowserDownloadBridge.Request> handoffs = new HashMap<>();
+    private int videoChoiceEpoch;
+    private Dialog videoChoices;
     /** VIA 嗅探状态机：角标显隐与不支持站点策略。 */
     private final ViaSnifferStateMachine viaSniffer = new ViaSnifferStateMachine();
     private ImageButton snifferButton;
@@ -214,7 +215,6 @@ public final class BrowserActivity extends Activity {
     private boolean hasRestorableClosedTab;
     private com.example.cleanrecovery.ui.browser.BrowserPermissionController permissions;
     private BrowserDatabaseHelper dbHelper;
-    private UniversalDownloadManager downloadManager;
 
     /** 全屏状态。 */
     private boolean fullscreen = false;
@@ -226,25 +226,39 @@ public final class BrowserActivity extends Activity {
 
     /** 每个标签的嗅探状态。 */
     private static final class TabState {
-        final MediaSniffer sniffer;
         final List<String> networkLog = new ArrayList<>();
         BrowserAdBlocker adBlocker;
         PageClickCollector clickCollector;
         boolean adMarkerArmed;
         boolean incognito;
+        // Sticky for this document, including same-document navigation and retained WebViews.
+        boolean privateVideoDocument;
+        // Custom engines may not have a parseable results URL. Retain only this page's query.
+        String searchUrl;
+        SearchEngines.SearchResult search;
         /** 当前页累计拦截数（盾牌徽标）。 */
         int pageBlockedCount;
         int resourceSourceId = -1;
+        volatile Object documentIdentity = new Object();
+        final BrowserVideoSources.Restrictions videoRestrictions = new BrowserVideoSources.Restrictions();
+        Object resourceDocument;
+        Object recordedDocument;
+        Object homeReturnDocument;
+        boolean privateResource;
+        volatile List<ViaSnifferStateMachine.Candidate> resources = java.util.Collections.emptyList();
         long lastTouchTimeMs = 0;
         int lastHitType = 0;
         int toolbarColor = Color.WHITE;
         int readerStatus;
         long readerHintUntil;
         int documentGeneration;
-
-        TabState(MediaSniffer sniffer) {
-            this.sniffer = sniffer;
-        }
+        boolean uploadDelivered;
+        String pendingScrollUrl;
+        int scrollGeneration = -1;
+        boolean scrollReady;
+        String aiTopic;
+        String aiPageText;
+        boolean popupWindow;
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -254,14 +268,21 @@ public final class BrowserActivity extends Activity {
         if (savedInstanceState != null) pendingAiExport = savedInstanceState.getString("ai_export_topic");
         SystemUiHelper.apply(this);
         setContentView(R.layout.activity_browser);
+        AppStartup.bindNavigation(this);
+        BrowserDataCleaner.registerHistory(historyOwner);
 
         prefs = new BrowserPrefs(this);
+        retention = new BrowserPageRetention(getSystemService(android.app.ActivityManager.class), tabs,
+                new BrowserPageRetention.Host() {
+                    @Override public boolean canRelease(TabManager.Tab tab, TabManager.Page page) {
+                        return canReleasePage(tab, page);
+                    }
+                    @Override public boolean saveAndRelease(TabManager.Tab tab, TabManager.Page page) {
+                        return freezePage(tab, page);
+                    }
+                });
         customTabMode = isCustomTabIntent(getIntent()) && !prefs.disableCustomTabs();
-        if (prefs.webdavAutoSync() && !prefs.webdavUrl().trim().isEmpty()
-                && prefs.webdavSyncData() != 0) {
-            new Thread(() -> com.example.cleanrecovery.ui.browser.BrowserWebdavSynchronizer.sync(this),
-                    "webdav-auto-sync").start();
-        }
+        // Do not replay a saved auto-sync preference until conflicts can be resolved safely.
         permissions = new com.example.cleanrecovery.ui.browser.BrowserPermissionController(this, prefs);
         dbHelper = BrowserDatabaseHelper.getInstance(this);
         WebView.setWebContentsDebuggingEnabled(prefs.webDebug());
@@ -285,7 +306,7 @@ public final class BrowserActivity extends Activity {
         homeScroll = findViewById(R.id.browser_home_scroll);
         nightMask = findViewById(R.id.browser_night_mask);
         incognitoHint = findViewById(R.id.browser_incognito_hint);
-        homeLogo = findViewById(R.id.browser_home_logo);
+        startPage = new BrowserStartPage(homeScroll, prefs);
         homeGrid = findViewById(R.id.browser_home_grid);
         homeScroll.addOnLayoutChangeListener((view, l, t, r, b, oldL, oldT, oldR, oldB) -> {
             if (r - l != oldR - oldL) layoutHomeBookmarks();
@@ -303,7 +324,6 @@ public final class BrowserActivity extends Activity {
         findInput = findViewById(R.id.browser_find_input);
         reloadIcon = findViewById(R.id.browser_reload);
         ImageView searchToggle = findViewById(R.id.browser_search_toggle);
-        ImageView hideBarIcon = findViewById(R.id.browser_hide_bar);
         TextView homeBarTitle = findViewById(R.id.browser_home_title);
         ImageView siteInfoIcon = findViewById(R.id.browser_site_info);
         adBadge = findViewById(R.id.browser_ad_badge);
@@ -323,10 +343,10 @@ public final class BrowserActivity extends Activity {
         });
         siteInfoIcon.setOnClickListener(v -> onReaderIconClick());
         urlGoButton.setOnClickListener(v -> loadUrlFromInput());
-        findViewById(R.id.browser_app_home).setOnClickListener(v -> returnToAppHome());
+        findViewById(R.id.browser_app_home).setOnClickListener(v -> AppStartup.openDownloads(this));
         findViewById(R.id.browser_edit_clear).setOnClickListener(v -> { urlInput.setText(""); urlInput.requestFocus(); });
         homeBarTitle.setOnClickListener(v -> focusAddressBar());
-        hideBarIcon.setOnClickListener(v -> launchQrScanner());
+        findViewById(R.id.core_browser_scan).setOnClickListener(v -> launchQrScanner());
         findViewById(R.id.browser_edit_scan).setOnClickListener(v -> launchQrScanner());
         findViewById(R.id.browser_edit_search).setOnClickListener(v -> showEnginePicker());
         pageBarTitle.setOnClickListener(v -> focusAddressBar());
@@ -375,14 +395,6 @@ public final class BrowserActivity extends Activity {
         });
 
         applyToolbarMode();
-
-        // 只恢复已有任务，空闲浏览不启动下载服务。
-        try {
-            if (!com.example.cleanrecovery.background.DownloadTaskDbHelper.getInstance(this).getRestorableTasks().isEmpty())
-                startService(new Intent(this, BackgroundDownloadService.class));
-        } catch (Exception e) {
-            Log.w(TAG, "后台下载服务启动失败: " + e.getMessage());
-        }
 
         // 地址栏 / 主页胶囊搜索回车
         android.widget.TextView.OnEditorActionListener goAction = (v, actionId, event) -> {
@@ -438,18 +450,18 @@ public final class BrowserActivity extends Activity {
             if (insets == null) return;
             boolean visible = insets.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime());
             boolean wasVisible = searchImeWasVisible; searchImeWasVisible = visible;
-            if (wasVisible && !visible && (addressBarEditing || homeSearch.hasFocus()
-                    || (homeCustomWeb != null && homeCustomWeb.getVisibility() == View.VISIBLE && homeCustomWeb.hasFocus()))) endSearchInput();
+            if (wasVisible != visible) {
+                updatePageDrawer();
+                updateHandoff();
+            }
+            if (wasVisible && !visible && (addressBarEditing || homeSearch.hasFocus())) endSearchInput();
         });
-        if (homeLogo != null) {
-            homeLogo.setOnClickListener(v -> {
-                Intent it = new Intent(this, BrowserHomeCustomizeActivity.class);
-                it.putExtra(BrowserHomeCustomizeActivity.EXTRA_PAGE, "logo");
-                startActivityForResult(it, REQ_SETTINGS);
-            });
-        }
         updateSearchHints();
-        applyHomeCustomization();
+        homeSearch.setOnFocusChangeListener((v, focus) ->
+                homeSearch.setGravity(Gravity.CENTER_VERTICAL | (focus ? Gravity.START : Gravity.CENTER_HORIZONTAL)));
+        findViewById(R.id.core_browser_protection).setOnClickListener(v ->
+                startActivityForResult(new Intent(this, BrowserSettingsActivity.class)
+                        .putExtra(BrowserSettingsActivity.EXTRA_OPEN_ADBLOCK, true), REQ_SETTINGS));
 
         navBackButton.setOnClickListener(v -> {
             TabManager.Tab cur = tabs.current();
@@ -484,15 +496,18 @@ public final class BrowserActivity extends Activity {
         };
         com.example.cleanrecovery.ui.browser.BrowserToolbarGestures.bind(findViewById(R.id.browser_bottom_bar), toolbarSwipe);
         com.example.cleanrecovery.ui.browser.BrowserToolbarGestures.bind(toolbar, toolbarSwipe);
-        homeAddButton = new ImageButton(this);
-        homeAddButton.setImageResource(R.drawable.ic_add);
-        homeAddButton.setBackgroundResource(R.drawable.bg_via_menu_cell);
-        homeAddButton.setContentDescription(getString(R.string.via_home_add));
-        homeAddButton.setOnClickListener(v -> showAddQuickLinkDialog());
+        findViewById(R.id.core_browser_add_link).setOnClickListener(v -> showAddQuickLinkDialog());
+        buildHomeActions();
 
         // 初始标签：无显式 URL 时进入 VIA 九宫格主页。兼容 VIA 默认浏览器入口：
         // ACTION_VIEW(data)、ACTION_SEND(text/plain)、WEB_SEARCH/PROCESS_TEXT(query)。
-        String initialUrl = resolveLaunchUrl(getIntent());
+        BrowserDownloadBridge.Request handoff = BrowserDownloadBridge.takeRequest(getIntent());
+        if (handoff != null) {
+            prepareExternalSession();
+            openDownloadTab(handoff);
+            return;
+        }
+        String initialUrl = normalizedLaunchUrl(getIntent());
         if (initialUrl == null || initialUrl.isEmpty()) {
             String session = prefs.sessionTabs();
             if (prefs.restoreTabs() == 1 && restoreSession(session)) {
@@ -524,15 +539,15 @@ public final class BrowserActivity extends Activity {
                 }
             }
         } else {
-            if (prefs.restoreTabs() == 1) restoreSession(prefs.sessionTabs());
+            prepareExternalSession();
             newTab(initialUrl);
         }
-        updateProxyIndicator();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        retention.setVisible(true);
         if (fullscreenVideoView == null) {
             setRequestedOrientation(prefs.orientationMode() == 1
                     ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
@@ -540,16 +555,6 @@ public final class BrowserActivity extends Activity {
                     : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
         }
         applyToolbarMode();
-        // 从 ProxyActivity 返回后，按当前代理状态重新 apply/clear
-        TabManager.Tab cur = tabs.current();
-        if (cur != null && cur.webView != null) {
-            if (ProxyRouter.isProxyActive()) {
-                ProxyRouter.applyProxy(cur.webView);
-            } else {
-                ProxyRouter.clearProxy();
-            }
-        }
-        updateProxyIndicator();
     }
 
     @Override
@@ -558,16 +563,285 @@ public final class BrowserActivity extends Activity {
         setIntent(intent);
         customTabMode = isCustomTabIntent(intent) && !prefs.disableCustomTabs();
         configureCustomTabUi();
-        String target = resolveLaunchUrl(intent);
-        if (target != null && !target.trim().isEmpty()) {
-            ViaAddressResolver.Resolution resolution = ViaAddressResolver.resolve(
-                    target,
-                    SearchEngines.prefix(prefs, prefs.searchEngine()),
-                    false);
-            if (resolution.getOutput() != null && !resolution.getOutput().isEmpty()) {
-                loadUrlInCurrent(resolution.getOutput());
+        BrowserDownloadBridge.Request request = BrowserDownloadBridge.takeRequest(intent);
+        if (request != null) {
+            openDownloadTab(request);
+            return;
+        }
+        String target = normalizedLaunchUrl(intent);
+        if (!TextUtils.isEmpty(target)) {
+            if (tabs.current() != null && tabs.current().transientSession) newTab(target);
+            else loadUrlInCurrent(target);
+        }
+    }
+
+    /** External pages cannot decide whether to discard a session awaiting user approval. */
+    private void prepareExternalSession() {
+        String session = prefs.sessionTabs();
+        if (prefs.restoreTabs() == 1) restoreSession(session, false);
+        else if (prefs.restoreTabs() == 2 && !TextUtils.isEmpty(session)) restorePromptPending = true;
+    }
+
+    private void openDownloadTab(BrowserDownloadBridge.Request request) {
+        TabManager.Tab tab = newTab(null, false);
+        tab.transientSession = true;
+        handoffs.put(tab.id, request);
+        tab.url = request.url;
+        if (prefs.incognitoMode() || prefs.effectiveIncognito(tab.url)) tab.protectSearchPage();
+        applySettings(tab.webView, tab.url);
+        showTab(tab);
+        tab.webView.loadUrl(request.url);
+        updateTabBadge();
+    }
+
+    private TabManager.Tab handoffOwner(TabManager.Tab current) {
+        if (current == null || current.webView == null) return null;
+        TabState state = getState(current);
+        if (state == null || state.resourceSourceId < 0) return current;
+        TabManager.Tab source = tabs.find(state.resourceSourceId);
+        if (source == null || getState(source) == null || getState(source).documentIdentity != state.resourceDocument)
+            return null;
+        return source;
+    }
+
+    private boolean canReturnVideo(TabManager.Tab visible, TabManager.Tab owner) {
+        if (owner == null || owner.webView == null || tabs.current() != visible || prefs.incognitoMode()
+                || !canPersistPage(owner) || visible.privateSearch()) return false;
+        if (visible != owner && (!isResourcePage(visible, visible.url) || getState(visible).privateResource
+                || getState(visible).incognito)) return false;
+        return BrowserDownloadBridge.validAddress(owner.url) && TextUtils.equals(owner.url, owner.webView.getUrl());
+    }
+
+    private boolean canSelectVideo(TabManager.Tab visible, TabManager.Tab owner) {
+        return canReturnVideo(visible, owner) && !getState(owner).privateVideoDocument
+                && !getState(visible).privateVideoDocument;
+    }
+
+    private void updateHandoff() {
+        View bar = findViewById(R.id.core_browser_handoff);
+        TabManager.Tab visible = tabs.current();
+        TabManager.Tab owner = handoffOwner(visible);
+        boolean show = owner != null && handoffs.containsKey(owner.id) && !fullscreen && fullscreenVideoView == null
+                && !addressBarEditing && !searchImeWasVisible && !isHomeVisible() && canReturnVideo(visible, owner);
+        boolean media = show && canSelectVideo(visible, owner);
+        if (visible != owner && !media) show = false;
+        bar.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (!show) return;
+        TextView action = findViewById(R.id.core_browser_return_candidate);
+        View sources = findViewById(R.id.core_browser_video_sources);
+        sources.setVisibility(visible == owner && media ? View.VISIBLE : View.GONE);
+        action.setText(visible == owner ? "返回当前网页" : "选择视频来源");
+        action.setOnClickListener(v -> {
+            if (tabs.current() != visible || handoffOwner(visible) != owner) return;
+            if (visible == owner) sendVideoUrl(visible, owner, owner.url, true);
+            else chooseVideo(visible, null);
+        });
+        sources.setOnClickListener(v -> {
+            if (tabs.current() == visible && handoffOwner(visible) == owner) chooseVideo(visible, null);
+        });
+        findViewById(R.id.core_browser_dismiss_handoff).setOnClickListener(v -> {
+            dismissVideoChoices();
+            handoffs.remove(owner.id);
+            updateHandoff();
+        });
+    }
+
+    private void dismissVideoChoices() {
+        videoChoiceEpoch++;
+        if (videoChoices != null) videoChoices.dismiss();
+        videoChoices = null;
+    }
+
+    private void videoSourceUnavailable() {
+        GlassToast.makeText(this, "视频来源无法确认或已变化，请回到原网页重新选择", GlassToast.LENGTH_LONG).show();
+    }
+
+    private void sendVideoUrl(TabManager.Tab visible, TabManager.Tab owner, String url, boolean webpage) {
+        if (isFinishing() || isDestroyed() || handoffOwner(visible) != owner || !canReturnVideo(visible, owner)
+                || !BrowserDownloadBridge.validAddress(url) || prefs.effectiveIncognito(url)) return;
+        BrowserDownloadBridge.Request request = handoffs.get(owner.id);
+        // The original task already owns its submitted address. Never send a new private location.
+        if (webpage && (!url.equals(owner.url) || request == null
+                || (!url.equals(request.url) && !ViaSnifferStateMachine.publicPageUrl(url)))) {
+            videoSourceUnavailable();
+            return;
+        }
+        if (!webpage && !canSelectVideo(visible, owner)) return;
+        if (!webpage && !owner.transientSession && visible != owner) {
+            BrowserFileDownloads.video(this, url);
+            return;
+        }
+        if (BrowserDownloadBridge.returnCandidate(this, request, url, false)) {
+            handoffs.remove(owner.id);
+            updateHandoff();
+        } else videoSourceUnavailable();
+    }
+
+    private void chooseVideo(TabManager.Tab visible, String requested) {
+        TabManager.Tab owner = handoffOwner(visible);
+        if (!canSelectVideo(visible, owner) || !ViaSnifferStateMachine.publicPageUrl(owner.url)
+                || (owner.transientSession && !handoffs.containsKey(owner.id))) {
+            videoSourceUnavailable();
+            return;
+        }
+        dismissVideoChoices();
+        new VideoSelection(visible, owner, requested).open();
+    }
+
+    /** One user interaction. No source snapshot is written to history, preferences or an Intent. */
+    private final class VideoSelection {
+        private final TabManager.Tab visible, owner;
+        private final WebView view, visibleView;
+        private final Object document, visibleDocument;
+        private final BrowserDownloadBridge.Request request;
+        private final String page, requested;
+        private final int epoch = videoChoiceEpoch;
+        private final List<VideoOption> choices = new ArrayList<>();
+
+        VideoSelection(TabManager.Tab visible, TabManager.Tab owner, String requested) {
+            this.visible = visible;
+            this.owner = owner;
+            this.requested = requested;
+            view = owner.webView;
+            visibleView = visible.webView;
+            document = getState(owner).documentIdentity;
+            visibleDocument = getState(visible).documentIdentity;
+            request = handoffs.get(owner.id);
+            page = owner.url;
+        }
+
+        private boolean current() {
+            return !isFinishing() && !isDestroyed() && epoch == videoChoiceEpoch && !isHomeVisible()
+                    && tabs.current() == visible && visible.webView == visibleView && owner.webView == view
+                    && getState(visible) != null && getState(visible).documentIdentity == visibleDocument
+                    && getState(owner) != null && getState(owner).documentIdentity == document
+                    && handoffOwner(visible) == owner && handoffs.get(owner.id) == request
+                    && page.equals(owner.url) && canSelectVideo(visible, owner);
+        }
+
+        private void probe(java.util.function.Consumer<List<BrowserVideoSources.Source>> callback) {
+            if (!current()) return;
+            try {
+                String script = "location.href===" + org.json.JSONObject.quote(page)
+                        + "?" + BrowserVideoSources.script() + ":null";
+                view.evaluateJavascript(script, json -> {
+                    if (!current()) return;
+                    List<BrowserVideoSources.Source> sources = BrowserVideoSources.parse(json);
+                    if (sources == null || getState(owner).videoRestrictions.blocked(page)) {
+                        videoSourceUnavailable();
+                        return;
+                    }
+                    for (BrowserVideoSources.Source source : sources) {
+                        if (!source.blob() && (prefs.effectiveIncognito(source.url)
+                                || getState(owner).videoRestrictions.blocked(source.url))) {
+                            videoSourceUnavailable();
+                            return;
+                        }
+                    }
+                    callback.accept(sources);
+                });
+            } catch (RuntimeException unavailable) {
+                videoSourceUnavailable();
             }
         }
+
+        void open() {
+            probe(sources -> {
+                List<ViaSnifferStateMachine.Candidate> captured = viaSniffer.videoCandidates(owner.id);
+                for (BrowserVideoSources.Source source : sources) {
+                    if (source.blob()) continue;
+                    if (!source.playlist()) add(new VideoOption(source.url, source.label(), VideoKind.ELEMENT));
+                    else if (source.requestedPlaylist(captured)) {
+                        String format = "mpd".equals(ViaSnifferStateMachine.extractExtension(source.url)) ? "DASH" : "HLS";
+                        add(new VideoOption(source.url, "候选清单 · " + format, VideoKind.PLAYLIST));
+                    }
+                }
+                if (requested == null && request != null)
+                    choices.add(new VideoOption(page, "当前网页", VideoKind.PAGE));
+                if (choices.isEmpty()) { videoSourceUnavailable(); return; }
+                show(sources);
+            });
+        }
+
+        private void add(VideoOption option) {
+            if (requested != null && !requested.equals(option.url)) return;
+            if (prefs.effectiveIncognito(option.url) || getState(owner).videoRestrictions.blocked(option.url)) return;
+            for (VideoOption choice : choices) if (option.url.equals(choice.url)) return;
+            choices.add(option);
+        }
+
+        private void show(List<BrowserVideoSources.Source> before) {
+            LinearLayout list = new LinearLayout(BrowserActivity.this);
+            list.setOrientation(LinearLayout.VERTICAL);
+            ScrollView scroll = new ScrollView(BrowserActivity.this);
+            scroll.addView(list);
+            AlertDialog dialog = new ViaDialogBuilder(BrowserActivity.this)
+                    .setTitle("选择视频来源").setView(scroll).setNegativeButton(android.R.string.cancel, null).create();
+            for (VideoOption option : choices) {
+                TextView row = new TextView(BrowserActivity.this);
+                String host = Uri.parse(option.url).getHost();
+                row.setText(option.label + "\n" + (list.getChildCount() + 1) + " · " + host);
+                row.setTextSize(15);
+                row.setTextColor(prefs.nightMode() ? Color.WHITE : getColor(R.color.core_text));
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setMinHeight(dp(56));
+                row.setPadding(dp(16), dp(9), dp(16), dp(9));
+                android.graphics.drawable.Drawable icon = getDrawable(option.kind.icon).mutate();
+                icon.setBounds(0, 0, dp(24), dp(24));
+                icon.setTint(homeAccentColor());
+                row.setCompoundDrawablesRelative(icon, null, null, null);
+                row.setCompoundDrawablePadding(dp(12));
+                row.setBackgroundResource(R.drawable.bg_via_menu_cell);
+                row.setOnClickListener(v -> {
+                    dialog.dismiss();
+                    probe(now -> {
+                        if (!BrowserVideoSources.samePlayback(before, now) || !available(option, now)) {
+                            videoSourceUnavailable();
+                            return;
+                        }
+                        sendVideoUrl(visible, owner, option.url, option.kind == VideoKind.PAGE);
+                    });
+                });
+                list.addView(row, new LinearLayout.LayoutParams(-1, -2));
+            }
+            dialog.setOnDismissListener(d -> { if (videoChoices == dialog) videoChoices = null; });
+            videoChoices = dialog;
+            dialog.show();
+        }
+
+        private boolean available(VideoOption option, List<BrowserVideoSources.Source> now) {
+            if (option.kind == VideoKind.PAGE) return option.url.equals(page);
+            if (getState(owner).videoRestrictions.blocked(option.url)) return false;
+            for (BrowserVideoSources.Source source : now) {
+                if (source.blob() || !option.url.equals(source.url)) continue;
+                return option.kind == VideoKind.ELEMENT ? !source.playlist()
+                        : source.requestedPlaylist(viaSniffer.videoCandidates(owner.id));
+            }
+            return false;
+        }
+    }
+
+    private enum VideoKind {
+        ELEMENT(R.drawable.ic_play_outline), PLAYLIST(R.drawable.ic_via_layers), PAGE(R.drawable.ic_via_globe);
+        final int icon;
+        VideoKind(int icon) { this.icon = icon; }
+    }
+
+    private static final class VideoOption {
+        final String url, label;
+        final VideoKind kind;
+
+        VideoOption(String url, String label, VideoKind kind) {
+            this.url = url;
+            this.label = label;
+            this.kind = kind;
+        }
+    }
+
+    private String normalizedLaunchUrl(Intent intent) {
+        String input = resolveLaunchUrl(intent);
+        if (TextUtils.isEmpty(input)) return "";
+        return ViaAddressResolver.resolve(input, SearchEngines.prefix(prefs, prefs.searchEngine()), false).getOutput();
     }
 
     /**
@@ -639,13 +913,6 @@ public final class BrowserActivity extends Activity {
         }
     }
 
-    /** 显示 VIA 风格主页（Logo + 胶囊搜索 + 快捷链接）。 */
-    private void returnToAppHome() {
-        startActivity(new Intent(this, MainActivity.class)
-                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP));
-        finish();
-    }
-
     private void showHome() {
         dismissPopupPrompt();
         endSearchInput();
@@ -666,18 +933,18 @@ public final class BrowserActivity extends Activity {
         }
         renderHomeGrid();
         addressBarEditing = false;
-        homeScroll.setVisibility(!usesHtmlHome() ? View.VISIBLE : View.GONE);
-        if (homeCustomWeb != null) homeCustomWeb.setVisibility(
-                !usesHtmlHome() ? View.GONE : View.VISIBLE);
-        applyToolbarMode();
+        homeScroll.setVisibility(View.VISIBLE);
         urlInput.setText("");
         if (homeSearch != null) homeSearch.setText("");
-        showSearchEngineSwitcher = false;
-        lastSearchQuery = "";
-        rebuildSearchEngineRow();
+        bindSearch(null, null);
+        updateSearchHints();
         setSearchEngineRowVisible(false);
         TabManager.Tab cur = tabs.current();
         if (cur != null) {
+            TabState state = getState(cur);
+            if (state != null && cur.webView != null && !TextUtils.isEmpty(cur.url)) {
+                state.homeReturnDocument = cur.url.equals(cur.webView.getUrl()) ? state.documentIdentity : null;
+            }
             cur.url = "";
             updateNavButtons(cur);
         }
@@ -685,325 +952,101 @@ public final class BrowserActivity extends Activity {
         updateSnifferButton();
     }
 
-    private void hideHome() {
-        endSearchInput();
-        homeScroll.setVisibility(View.GONE);
-        if (homeCustomWeb != null) homeCustomWeb.setVisibility(View.GONE);
-    }
-
-    private boolean usesHtmlHome() {
-        return !TextUtils.isEmpty(prefs.homeCustomCss()) || prefs.homeLogoMode() == 2
-            || prefs.homeLogoMode() != 0 || prefs.homeSearchEffect() == 1 || !prefs.homeBackgroundUri().isEmpty()
-            || prefs.homeLogoWidth() != 0 || prefs.homeLogoSize() != 72 || prefs.homeLogoRadius() != 50
-            || prefs.homeSearchRadius() != 100 || prefs.homeSearchAlpha() != 0 || prefs.homeSearchStroke() != 1
-            || prefs.homeSearchStrokeAlpha() != 24 || prefs.homeSearchStyle() != 0 || prefs.homeSearchLine()
-            || !prefs.homeSearchVisible() || prefs.homeBackgroundColor() != Color.WHITE
-            || prefs.homeFavoriteWidth() != 46 || prefs.homeFavoriteHeight() != 46 || prefs.homeFavoriteRadius() != 100
-            || prefs.homeFavoriteIconStyle() != 0 || prefs.homeFavoriteIconColor() != 0
-            || prefs.homeFavoriteIconDisabled() || prefs.homeFavoriteTitleDisabled();
-    }
-
-    private boolean isHomeVisible() {
-        return (homeScroll != null && homeScroll.getVisibility() == View.VISIBLE)
-            || (homeCustomWeb != null && homeCustomWeb.getVisibility() == View.VISIBLE);
-    }
-
-    private void applyHomeCustomization() {
-        if (homeScroll == null || homeSearch == null || homeLogo == null) return;
-        applyCustomHomeCss();
-        homeScroll.setBackgroundColor(prefs.nightMode() ? Color.BLACK : prefs.homeBackgroundColor());
-        String bgUri = prefs.homeBackgroundUri();
-        if (!TextUtils.isEmpty(bgUri)) {
-            try {
-                android.graphics.drawable.Drawable bg = android.graphics.drawable.Drawable.createFromStream(
-                        getContentResolver().openInputStream(Uri.parse(bgUri)), null);
-                if (bg != null) {
-                    bg.setAlpha((int) (255 * (prefs.homeBackgroundOpacity() / 100f)));
-                    homeScroll.setBackground(bg);
-                }
-            } catch (Exception ignored) { homeScroll.setBackgroundColor(prefs.nightMode() ? Color.BLACK : prefs.homeBackgroundColor()); }
-        }
-        int mode = prefs.homeLogoMode();
-        int height = dp(prefs.homeLogoSize());
-        int width = prefs.homeLogoWidth() == 0 ? Math.round(height * 124f / 90f) : dp(prefs.homeLogoWidth());
-        ViewGroup.LayoutParams lp = homeLogo.getLayoutParams();
-        lp.width = width; lp.height = height; homeLogo.setLayoutParams(lp);
-        homeLogo.setVisibility(mode == 4 ? View.GONE : View.VISIBLE);
-        homeLogo.setPadding(0, 0, 0, 0);
-        int logoRadius = (int) ((Math.min(width, height) / 2f) * (prefs.homeLogoRadius() / 100f));
-        GradientDrawable logoClip = new GradientDrawable();
-        logoClip.setColor(0x00ffffff);
-        logoClip.setCornerRadius(logoRadius);
-        homeLogo.setBackground(logoClip);
-        homeLogo.setClipToOutline(prefs.homeLogoRadius() > 0);
-        if (mode == 1 && !TextUtils.isEmpty(prefs.homeLogoUri())) {
-            try { homeLogo.setImageURI(Uri.parse(prefs.homeLogoUri())); } catch (Exception e) { homeLogo.setImageResource(R.drawable.ic_via_logo); }
-            homeLogo.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        } else if (mode == 2 || mode == 3) {
-            android.graphics.Bitmap bm = textLogoBitmap(prefs.homeLogoText(), Math.max(width, height), prefs.homeLogoBold(), prefs.homeLogoItalic());
-            homeLogo.setImageBitmap(bm);
-            homeLogo.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        } else {
-            homeLogo.setImageResource(R.drawable.ic_via_logo);
-            homeLogo.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        }
-
-        homeSearch.setVisibility(prefs.homeSearchVisible() ? View.VISIBLE : View.GONE);
-        GradientDrawable searchBg = new GradientDrawable();
-        searchBg.setShape(GradientDrawable.RECTANGLE);
-        searchBg.setCornerRadius(dp((int)((23 + prefs.homeSearchStroke()) * prefs.homeSearchRadius() / 100f)));
-        int alpha = (int) (255 * (prefs.homeSearchAlpha() / 100f));
-        searchBg.setColor((alpha << 24) | (prefs.nightMode() ? 0x001c1c1e : 0x00ffffff));
-        homeSearch.setTextColor(prefs.nightMode() ? 0xffcccccc : 0xff212121);
-        homeSearch.setHintTextColor(prefs.nightMode() ? 0xff999999 : 0xff757575);
-        int strokeAlpha = Math.round(255 * prefs.homeSearchStrokeAlpha() / 100f);
-        int strokeColor = (strokeAlpha << 24);
-        if (prefs.homeSearchStyle() == 1 || prefs.homeSearchLine()) searchBg.setStroke(Math.max(1, dp(1)), strokeColor);
-        else if (prefs.homeSearchStroke() > 0) searchBg.setStroke(dp(prefs.homeSearchStroke()), strokeColor);
-        if (prefs.homeSearchStyle() == 1 || prefs.homeSearchLine()) {
-            searchBg.setStroke(0, Color.TRANSPARENT); searchBg.setCornerRadius(0);
-            android.graphics.drawable.GradientDrawable line = new android.graphics.drawable.GradientDrawable();
-            line.setColor(strokeColor);
-            android.graphics.drawable.LayerDrawable layers = new android.graphics.drawable.LayerDrawable(
-                new android.graphics.drawable.Drawable[]{searchBg, line});
-            layers.setLayerHeight(1, Math.max(dp(1), dp(prefs.homeSearchStroke())));
-            layers.setLayerGravity(1, Gravity.BOTTOM);
-            homeSearch.setBackground(layers);
-        } else homeSearch.setBackground(searchBg);
-        homeSearch.setElevation(prefs.homeSearchEffect() == 1 ? dp(5) : 0);
-    }
-
-    @SuppressLint("SetJavaScriptEnabled")
-    private void applyCustomHomeCss() {
-        String customCss = prefs.homeCustomCss();
-        boolean atHome = tabs.current() == null || TextUtils.isEmpty(tabs.current().url);
-        if (!usesHtmlHome()) {
-            if (homeCustomWeb != null) homeCustomWeb.setVisibility(View.GONE);
-            return;
-        }
-        if (homeCustomWeb == null) {
-            homeCustomWeb = new WebView(this) {
-                @Override public android.view.inputmethod.InputConnection onCreateInputConnection(android.view.inputmethod.EditorInfo info) {
-                    android.view.inputmethod.InputConnection connection = super.onCreateInputConnection(info);
-                    info.imeOptions |= android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI
-                        | android.view.inputmethod.EditorInfo.IME_FLAG_NO_FULLSCREEN;
-                    return connection;
-                }
-            };
-            homeCustomWeb.setOnLongClickListener(v -> {
-                WebView.HitTestResult hit = homeCustomWeb.getHitTestResult();
-                String url = hit == null ? null : hit.getExtra();
-                if (url == null) return false;
-                boolean bookmarks = prefs.homeMode() == 2;
-                java.util.List<BrowserDatabaseHelper.Entry> entries = bookmarks ? dbHelper.listBookmarks() : dbHelper.listQuickLinks();
-                for (BrowserDatabaseHelper.Entry entry : entries) if (url.equals(entry.url)) {
-                    new ViaDialogBuilder(this).setTitle(R.string.via_home_remove).setMessage(entry.title + "\n" + entry.url)
-                        .setPositiveButton(android.R.string.ok, (d, w) -> {
-                            if (bookmarks) dbHelper.removeBookmark(entry.id); else dbHelper.removeQuickLink(entry.id);
-                            renderHomeGrid();
-                        }).setNegativeButton(android.R.string.cancel, null).show();
-                    return true;
-                }
-                return false;
-            });
-            homeCustomWeb.setBackgroundColor(Color.TRANSPARENT);
-            homeCustomWeb.getSettings().setJavaScriptEnabled(true);
-            homeCustomWeb.getSettings().setDomStorageEnabled(true);
-            homeCustomWeb.setWebViewClient(new WebViewClient() {
-                @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                    return openCustomHomeUrl(request == null ? null : request.getUrl().toString());
-                }
-                @Override public boolean shouldOverrideUrlLoading(WebView view, String url) {
-                    return openCustomHomeUrl(url);
-                }
-            });
-        }
-        if (homeCustomWeb.getParent() == null) {
-            webContainer.addView(homeCustomWeb, new FrameLayout.LayoutParams(-1, -1));
-        }
-        String html = customHomeHtml(customCss);
-        if (!html.equals(homeCustomHtml)) {
-            homeCustomHtml = html;
-            homeCustomWeb.loadDataWithBaseURL("https://local.via/", html, "text/html", "UTF-8", null);
-        }
-        homeCustomWeb.setVisibility(atHome ? View.VISIBLE : View.GONE);
-        if (atHome) homeScroll.setVisibility(View.GONE);
-    }
-
-    private boolean openCustomHomeUrl(String url) {
-        if (TextUtils.isEmpty(url) || "https://local.via/".equals(url)) return true;
-        if (url.startsWith("via://search")) {
-            String query = Uri.parse(url).getQueryParameter("q");
-            if (query != null) {
-                urlInput.setText(query);
-                loadUrlFromInput();
-            }
-            return true;
-        }
-        loadUrlInCurrent(url);
+    /** The start page covers the current document without adding a history entry. */
+    private boolean restoreCoveredPage(TabManager.Tab tab) {
+        if (tab == null || tab.webView == null || !TextUtils.isEmpty(tab.url)) return false;
+        TabState state = getState(tab);
+        if (state == null || state.homeReturnDocument != state.documentIdentity) return false;
+        String url = tab.webView.getUrl();
+        if (TextUtils.isEmpty(url) || com.example.cleanrecovery.ui.browser.BrowserInternalUrls.isHome(url)) return false;
+        state.homeReturnDocument = null;
+        tab.url = url;
+        hideHome();
+        urlInput.setText(url);
+        updateNavButtons(tab);
+        applyToolbarMode();
         return true;
     }
 
-    private String customHomeHtml(String customCss) {
-        return new com.example.cleanrecovery.ui.browser.HomePageRenderer(this).render(customCss);
+    private void hideHome() {
+        endSearchInput();
+        homeScroll.setVisibility(View.GONE);
     }
 
-    private Bitmap textLogoBitmap(String text, int size, boolean bold, boolean italic) {
-        Bitmap bitmap = Bitmap.createBitmap(Math.max(1, size), Math.max(1, size), Bitmap.Config.ARGB_8888);
-        android.graphics.Canvas canvas = new android.graphics.Canvas(bitmap);
-        android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
-        paint.setColor(0xff3b82f6);
-        int style = bold && italic
-                ? Typeface.BOLD_ITALIC
-                : bold ? Typeface.BOLD : italic ? Typeface.ITALIC : Typeface.NORMAL;
-        paint.setTypeface(Typeface.create(Typeface.DEFAULT, style));
-        paint.setTextAlign(android.graphics.Paint.Align.CENTER);
-        String display = TextUtils.isEmpty(text) ? "枢" : text.replaceAll("<[^>]+>", "").trim();
-        if (display.length() > 8) display = display.substring(0, 8);
-        paint.setTextSize(size * (display.length() <= 3 ? 0.36f : 0.24f));
-        android.graphics.Paint.FontMetrics fm = paint.getFontMetrics();
-        canvas.drawText(display, size / 2f, size / 2f - (fm.ascent + fm.descent) / 2f, paint);
-        return bitmap;
+    private boolean isHomeVisible() {
+        return homeScroll != null && homeScroll.getVisibility() == View.VISIBLE;
     }
 
-    /** 渲染主页九宫格快捷链接。 */
+    private void updatePageDrawer() {
+        TabManager.Tab tab = tabs.current();
+        toolbarLayout.setPageDrawerEnabled(tab != null && !tab.transientSession && !customTabMode
+                && !isHomeVisible() && !isResourcePage(tab, tab.url) && !addressBarEditing
+                && !searchImeWasVisible && !fullscreen && fullscreenVideoView == null);
+    }
+
+    private void buildHomeActions() {
+        startPage.refresh();
+        LinearLayout actions = findViewById(R.id.core_browser_actions);
+        actions.removeAllViews();
+        startPage.addAction(R.string.via_menu_bookmarks, R.string.via_menu_bookmarks,
+                R.drawable.core_browser_book, 0xff0579e8, () -> onMenuAction(R.id.menu_bookmarks));
+        startPage.addAction(R.string.via_menu_history, R.string.core_browser_history_description,
+                R.drawable.core_browser_history, 0xffe48815, () -> onMenuAction(R.id.menu_history));
+        startPage.addAction(R.string.core_browser_shortcut_offline, R.string.via_menu_offline,
+                R.drawable.core_browser_offline, 0xff069786, this::openOfflinePages);
+        startPage.addAction(R.string.via_menu_incognito,
+                prefs.incognitoMode() ? R.string.core_browser_private_off : R.string.core_browser_private_on,
+                R.drawable.core_browser_private, prefs.incognitoMode() ? 0xff6154cc : 0xff414958, this::toggleIncognito);
+    }
+
+    private int homeAccentColor() {
+        return prefs.nightMode() ? 0xff64b7ff : getColor(R.color.core_accent);
+    }
+
     private void renderHomeGrid() {
-        applyHomeCustomization();
-        homeGrid.removeAllViews();
+        startPage.refresh();
+        int generation = ++homeGridGeneration;
         boolean bookmarkHome = prefs.homeMode() == 2;
-        List<BrowserDatabaseHelper.Entry> links = bookmarkHome
-                ? dbHelper.listBookmarks() : dbHelper.listQuickLinks();
-        homeGrid.setVisibility(links.isEmpty() ? View.GONE : View.VISIBLE);
-        for (BrowserDatabaseHelper.Entry e : links) {
-            homeGrid.addView(buildQuickLinkItem(e, bookmarkHome));
-        }
-        layoutHomeBookmarks();
-    }
-
-    /** Fixed cells inside a centered grid; an incomplete row still starts in column one. */
-    private void layoutHomeBookmarks() {
-        if (homeGrid == null || prefs == null) return;
-        int viewport = homeScroll.getWidth();
-        if (viewport <= 0) viewport = getResources().getDisplayMetrics().widthPixels;
-        int iconWidth = prefs.homeFavoriteWidth();
-        int pitch = iconWidth + 18;
-        int columns = Math.max(1, Math.min(540 / pitch,
-            (int) Math.floor(viewport / getResources().getDisplayMetrics().density / pitch) - 1));
-        for (int i = 0; i < homeGrid.getChildCount(); i++) {
-            GridLayout.LayoutParams cell = (GridLayout.LayoutParams) homeGrid.getChildAt(i).getLayoutParams();
-            cell.columnSpec = GridLayout.spec(GridLayout.UNDEFINED);
-            cell.rowSpec = GridLayout.spec(GridLayout.UNDEFINED);
-            homeGrid.getChildAt(i).setLayoutParams(cell);
-        }
-        homeGrid.setColumnCount(columns);
-        ViewGroup.LayoutParams grid = homeGrid.getLayoutParams();
-        int gridWidth = columns * (dp(iconWidth) + 2 * dp(9));
-        if (grid.width != gridWidth) { grid.width = gridWidth; homeGrid.setLayoutParams(grid); }
-        for (int i = 0; i < homeGrid.getChildCount(); i++) {
-            GridLayout.LayoutParams cell = (GridLayout.LayoutParams) homeGrid.getChildAt(i).getLayoutParams();
-            cell.columnSpec = GridLayout.spec(i % columns, GridLayout.START);
-            cell.rowSpec = GridLayout.spec(i / columns, GridLayout.TOP);
-            homeGrid.getChildAt(i).setLayoutParams(cell);
-        }
-    }
-
-    /** 异步加载站点 favicon 到 ImageView；失败回退显示首字母。 */
-    private void loadFavicon(ImageView favicon, TextView letter, String url) {
-        String host = extractHost(url);
-        if (host.isEmpty()) {
-            return; // 保留首字母回退
-        }
         executor.execute(() -> {
-            Bitmap bitmap = FaviconFetcher.fetch(host);
-            if (bitmap != null) {
-                mainHandler.post(() -> {
-                    favicon.setImageBitmap(bitmap);
-                    favicon.clearColorFilter();
-                    favicon.setVisibility(View.VISIBLE);
-                    letter.setVisibility(View.GONE);
-                });
-            }
-            // 失败：保持首字母可见（默认即首字母）
+            List<BrowserDatabaseHelper.Entry> links = dbHelper.homeEntries(bookmarkHome);
+            mainHandler.post(() -> {
+                if (generation != homeGridGeneration || isDestroyed() || isFinishing()) return;
+                homeGrid.removeAllViews();
+                homeGrid.setVisibility(links.isEmpty() ? View.GONE : View.VISIBLE);
+                for (BrowserDatabaseHelper.Entry entry : links) {
+                    homeGrid.addView(buildQuickLinkItem(entry, bookmarkHome));
+                }
+                layoutHomeBookmarks();
+            });
         });
     }
 
-    /** 从 URL 提取 host，失败返回空串。 */
-    private static String extractHost(String url) {
-        if (url == null) return "";
-        try {
-            return Uri.parse(url).getHost();
-        } catch (Exception e) {
-            return "";
+    /** Four columns on a phone. Keep incomplete rows aligned with the first full row. */
+    private void layoutHomeBookmarks() {
+        if (homeGrid == null || homeGrid.getChildCount() == 0) return;
+        int width = homeScroll.getWidth();
+        if (width == 0) width = getResources().getDisplayMetrics().widthPixels;
+        View content = findViewById(R.id.browser_home_content);
+        width -= content.getPaddingLeft() + content.getPaddingRight();
+        int columns = Math.max(1, Math.min(width >= dp(520) ? 8 : 4, width / dp(64)));
+        int pitch = Math.max(dp(48), width / columns);
+        if (homeGrid.getColumnCount() != columns) {
+            for (int i = 0; i < homeGrid.getChildCount(); i++) {
+                homeGrid.getChildAt(i).setLayoutParams(new GridLayout.LayoutParams());
+            }
+            homeGrid.setColumnCount(columns);
+        }
+        for (int i = 0; i < homeGrid.getChildCount(); i++) {
+            GridLayout.LayoutParams cell = new GridLayout.LayoutParams(
+                    GridLayout.spec(i / columns, GridLayout.TOP), GridLayout.spec(i % columns, GridLayout.START));
+            cell.width = pitch;
+            cell.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+            homeGrid.getChildAt(i).setLayoutParams(cell);
         }
     }
 
-    /** 构建一个九宫格快捷链接项。 */
     private View buildQuickLinkItem(BrowserDatabaseHelper.Entry e, boolean bookmarkHome) {
-        LinearLayout item = new LinearLayout(this);
-        item.setOrientation(LinearLayout.VERTICAL);
-        item.setGravity(Gravity.CENTER_HORIZONTAL);
-        GridLayout.LayoutParams lp = new GridLayout.LayoutParams();
-        lp.width = dp(prefs.homeFavoriteWidth());
-        lp.height = GridLayout.LayoutParams.WRAP_CONTENT;
-        lp.setMargins(dp(9), dp(4), dp(9), dp(4));
-        lp.columnSpec = GridLayout.spec(GridLayout.UNDEFINED, GridLayout.START);
-        item.setLayoutParams(lp);
-
-        final TextView letter = new TextView(this);
-        letter.setGravity(Gravity.CENTER);
-        String letterStr = (e.title != null && !e.title.isEmpty())
-                ? e.title.substring(0, 1).toUpperCase(Locale.ROOT) : "?";
-        letter.setText(letterStr);
-        letter.setTextColor(Color.WHITE);
-        letter.setTextSize(18);
-        letter.setTypeface(letter.getTypeface(), android.graphics.Typeface.BOLD);
-        LinearLayout iconLp = new LinearLayout(this);
-        iconLp.setOrientation(LinearLayout.VERTICAL);
-        int sideW = dp(prefs.homeFavoriteWidth());
-        int sideH = dp(prefs.homeFavoriteHeight());
-        LinearLayout.LayoutParams iconLl = new LinearLayout.LayoutParams(sideW, sideH);
-        iconLl.gravity = Gravity.CENTER_HORIZONTAL;
-        iconLp.setLayoutParams(iconLl);
-        iconLp.setGravity(Gravity.CENTER);
-        GradientDrawable favBg = new GradientDrawable();
-        favBg.setShape(GradientDrawable.RECTANGLE);
-        favBg.setColor(com.example.cleanrecovery.ui.browser.HomePageRenderer.siteColor(e.url));
-        favBg.setCornerRadius((Math.min(sideW, sideH) / 2f) * (prefs.homeFavoriteRadius() / 100f));
-        iconLp.setBackground(favBg);
-        iconLp.setClipToOutline(true);
-        iconLp.setVisibility(prefs.homeFavoriteIconDisabled() ? View.GONE : View.VISIBLE);
-        iconLp.addView(letter);
-
-        // favicon：优先 google s2/favicons，异步加载到 ImageView，失败回退首字母
-        final ImageView favicon = new ImageView(this);
-        LinearLayout.LayoutParams favLp = new LinearLayout.LayoutParams(sideW, sideH);
-        favLp.gravity = Gravity.CENTER;
-        favicon.setLayoutParams(favLp);
-        favicon.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        int pad = getResources().getDimensionPixelSize(R.dimen.space_sm);
-        favicon.setPadding(0, 0, 0, 0);
-        favicon.setVisibility(View.GONE);
-        iconLp.addView(favicon);
-        if (prefs.homeFavoriteIconStyle() == 0) loadFavicon(favicon, letter, e.url);
-
-        TextView title = new TextView(this);
-        title.setText(e.title);
-        title.setTextColor(prefs.nightMode() ? 0xffcccccc : getResources().getColor(R.color.text_secondary));
-        title.setTextSize(10);
-        title.setSingleLine(true);
-        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        title.setMaxWidth(sideW);
-        title.setGravity(Gravity.CENTER);
-        title.setVisibility(prefs.homeFavoriteTitleDisabled() ? View.GONE : View.VISIBLE);
-        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
-                sideW, dp(20));
-        titleLp.gravity = Gravity.CENTER_HORIZONTAL;
-        titleLp.setMargins(0, dp(2), 0, 0);
-        title.setLayoutParams(titleLp);
-
-        item.addView(iconLp);
-        item.addView(title);
-
+        View item = startPage.site(e.title, e.url);
         item.setOnClickListener(v -> loadUrlInCurrent(e.url));
         item.setOnLongClickListener(v -> {
             new ViaDialogBuilder(this)
@@ -1022,42 +1065,50 @@ public final class BrowserActivity extends Activity {
         return item;
     }
 
-    /** 弹出添加快捷链接对话框。 */
+    /** A URL is sufficient. Derive a local label from the host when the title is omitted. */
     private void showAddQuickLinkDialog() {
-        final EditText titleInput = new EditText(this);
-        titleInput.setHint(R.string.via_home_add_hint);
-        final EditText urlInput2 = new EditText(this);
-        urlInput2.setHint(R.string.via_home_add_url);
-        urlInput2.setInputType(android.text.InputType.TYPE_TEXT_VARIATION_URI);
+        boolean bookmarks = prefs.homeMode() == 2;
+        EditText address = new EditText(this);
+        address.setHint(R.string.core_browser_site_url);
+        address.setSingleLine();
+        address.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_URI
+                | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        EditText title = new EditText(this);
+        title.setHint(R.string.core_browser_site_name);
+        title.setSingleLine();
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(48, 24, 48, 0);
-        box.addView(titleInput);
-        box.addView(urlInput2);
-        new ViaDialogBuilder(this)
-                .setTitle(R.string.via_home_add)
+        box.setPadding(dp(20), dp(8), dp(20), 0);
+        box.addView(address);
+        box.addView(title);
+        AlertDialog dialog = new ViaDialogBuilder(this)
+                .setTitle(bookmarks ? R.string.via_bookmarks_add : R.string.via_home_add)
                 .setView(box)
-                .setPositiveButton(android.R.string.ok, (d, w) -> {
-                    String t = titleInput.getText().toString().trim();
-                    String u = urlInput2.getText().toString().trim();
-                    if (u.isEmpty()) {
-                        GlassToast.makeText(this, R.string.via_home_add_url, GlassToast.LENGTH_SHORT).show();
-                        return;
-                    }
-                    if (!u.startsWith("http://") && !u.startsWith("https://")) {
-                        u = "https://" + u;
-                    }
-                    dbHelper.addQuickLink(t.isEmpty() ? u : t, u);
-                    renderHomeGrid();
-                    GlassToast.makeText(this, R.string.via_home_added, GlassToast.LENGTH_SHORT).show();
-                })
+                .setPositiveButton(android.R.string.ok, null)
                 .setNegativeButton(android.R.string.cancel, null)
                 .show();
-    }
-
-    /** 更新代理状态指示点。 */
-    private void updateProxyIndicator() {
-        // VIA 壳无状态点；代理状态由菜单「代理」条目承担
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String input = address.getText().toString().trim();
+            String url = input.contains("://") ? input : "https://" + input;
+            Uri parsed = Uri.parse(url);
+            if (input.isEmpty() || TextUtils.isEmpty(parsed.getHost()) || parsed.getUserInfo() != null
+                    || !("https".equalsIgnoreCase(parsed.getScheme()) || "http".equalsIgnoreCase(parsed.getScheme()))
+                    || input.matches(".*\\s.*") || input.contains("\\")) {
+                address.setError(getText(R.string.core_browser_invalid_url));
+                address.requestFocus();
+                return;
+            }
+            String name = title.getText().toString().trim();
+            if (name.isEmpty()) name = BrowserStartPage.hostTitle(url);
+            boolean added = dbHelper.addHomeEntry(name, url, bookmarks);
+            if (!added) {
+                address.setError("未能添加网站，请检查网址或是否已存在");
+                return;
+            }
+            dialog.dismiss();
+            renderHomeGrid();
+            GlassToast.makeText(this, R.string.via_home_added, GlassToast.LENGTH_SHORT).show();
+        });
     }
 
     /** URL 编码（兼容 minSdk 23：URLEncoder.encode(String, Charset) 需 API 33）。 */
@@ -1069,23 +1120,29 @@ public final class BrowserActivity extends Activity {
         }
     }
 
-    private void loadUrlInCurrentKeepingSearchSwitcher(String url) {
+    private void bindSearch(String url, SearchEngines.SearchResult search) {
+        TabManager.Tab tab = tabs.current();
+        TabState state = tab == null ? null : getState(tab);
+        if (state == null) return;
+        state.searchUrl = search == null ? null : url;
+        state.search = search;
+    }
+
+    private void loadUrlInCurrentKeepingSearchSwitcher(String url, int engine, String query) {
         if (url == null || url.isEmpty()) return;
-        int requestedEngine = activeSearchEngine;
-        String requestedQuery = lastSearchQuery;
+        TabManager.Tab currentTab = tabs.current();
+        boolean protect = isPrivateSearch(url);
         hasRestorableClosedTab = false;
         hideHome();
         addressBarEditing = false;
-        TabManager.Tab cur = tabs.current();
-        if (cur == null) newTab(url);
+        if (currentTab == null) newTab(url);
         else {
             urlInput.setText(url);
-            navigateToPage(cur, url, false);
+            navigateToPage(currentTab, url, false);
         }
+        markSearchPrivacy(protect);
         // Refresh against the destination, not the previous engine's URL.
-        activeSearchEngine = requestedEngine;
-        lastSearchQuery = requestedQuery;
-        showSearchEngineSwitcher = true;
+        bindSearch(url, new SearchEngines.SearchResult(engine, query));
         applyToolbarMode();
         updateSearchToolbar(url);
     }
@@ -1094,14 +1151,6 @@ public final class BrowserActivity extends Activity {
     private void loadUrlInCurrent(String url) {
         if (url == null || url.isEmpty()) return;
         hasRestorableClosedTab = false;
-        SearchEngines.SearchResult res = SearchEngines.parseSearchResult(url);
-        if (res != null) {
-            showSearchEngineSwitcher = true;
-            lastSearchQuery = res.query;
-            activeSearchEngine = res.engine;
-        } else {
-            showSearchEngineSwitcher = false;
-        }
         hideHome();
         addressBarEditing = false;
         TabManager.Tab cur = tabs.current();
@@ -1117,8 +1166,12 @@ public final class BrowserActivity extends Activity {
 
     /** 显示 VIA 风格底部 2×5 分页菜单。 */
     private void showMainMenu() {
-        new BrowserBottomMenu(
-                this, prefs, buildMenuEntries(), this::onMenuAction).show();
+        TabManager.Tab current = tabs.current();
+        View home = findViewById(R.id.core_nav_open);
+        boolean fallback = current != null && !current.transientSession && !customTabMode && !fullscreen
+                && fullscreenVideoView == null && !home.isShown() && !findViewById(R.id.core_nav_open_page).isShown();
+        new BrowserBottomMenu(this, prefs, buildMenuEntries(), this::onMenuAction)
+                .show(fallback ? () -> home.performClick() : null);
     }
 
     private void endSearchInput() {
@@ -1129,10 +1182,6 @@ public final class BrowserActivity extends Activity {
             if (suggestPopup != null) suggestPopup.dismiss();
             if (urlInput != null) urlInput.clearFocus();
             if (homeSearch != null) homeSearch.clearFocus();
-            if (homeCustomWeb != null && homeCustomWeb.getVisibility() == View.VISIBLE) {
-                homeCustomWeb.evaluateJavascript("if(document.activeElement)document.activeElement.blur();", null);
-                homeCustomWeb.clearFocus();
-            }
             View content = findViewById(android.R.id.content);
             content.setFocusableInTouchMode(true); content.requestFocus();
             android.view.inputmethod.InputMethodManager keyboard =
@@ -1223,12 +1272,6 @@ public final class BrowserActivity extends Activity {
         if (uaItem != null) {
             // VIA 首屏文案固定为「电脑模式」，点击后 GlassToast 提示开/关
             uaItem.setTitle(R.string.via_menu_computer_mode);
-        }
-        MenuItem proxyItem = source.getMenu().findItem(R.id.menu_proxy);
-        if (proxyItem != null) {
-            proxyItem.setTitle(ProxyRouter.isProxyActive()
-                    ? getString(R.string.via_proxy_on_short)
-                    : getString(R.string.via_proxy_off_short));
         }
         MenuItem imgItem = source.getMenu().findItem(R.id.menu_image_mode);
         if (imgItem != null) {
@@ -1397,6 +1440,7 @@ public final class BrowserActivity extends Activity {
             boolean now = !prefs.nightMode();
             prefs.setNightMode(now);
             renderHomeGrid();
+            buildHomeActions();
             for (TabManager.Tab t : tabs.all()) applyDarkMode(t.webView, now && prefs.forceDarkPages());
             applyToolbarMode();
             GlassToast.makeText(this, now ? R.string.via_night_on : R.string.via_night_off,
@@ -1419,9 +1463,6 @@ public final class BrowserActivity extends Activity {
             GlassToast.makeText(this,
                     enableDesktop ? R.string.via_computer_mode_on : R.string.via_computer_mode_off,
                     GlassToast.LENGTH_SHORT).show();
-            return true;
-        } else if (id == R.id.menu_proxy) {
-            startActivityForResult(new Intent(this, ProxyActivity.class), REQ_PROXY);
             return true;
         } else if (id == R.id.menu_reader) {
             enterReaderMode();
@@ -1637,11 +1678,11 @@ public final class BrowserActivity extends Activity {
         AlertDialog.Builder builder = new ViaDialogBuilder(sitePanelContext())
                 .setTitle(hostFromUrl(url) + " 的 Cookies").setView(scroll);
         if (TextUtils.isEmpty(rawCookies)) builder.setPositiveButton(android.R.string.ok, null);
-        else builder.setPositiveButton(android.R.string.copy, (d, w) -> {
+        else builder.setMessage("暂时无法只清除此网站的 Cookies。为避免其他网站退出登录，已暂停单站删除。")
+                .setPositiveButton(android.R.string.copy, (d, w) -> {
             android.content.ClipboardManager clipboard = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
             clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Cookies", rawCookies));
-        }).setNegativeButton(android.R.string.cancel, null)
-                .setNeutralButton("删除", (d, w) -> clearCookiesForUrl(url));
+        }).setNegativeButton(android.R.string.cancel, null);
         return builder.show();
     }
 
@@ -1667,7 +1708,7 @@ public final class BrowserActivity extends Activity {
                                 .setShortLabel(title.length() > 20 ? title.substring(0, 20) : title)
                                 .setLongLabel(title)
                                 .setIcon(android.graphics.drawable.Icon.createWithResource(
-                                        this, R.drawable.ic_via_logo))
+                                        this, R.mipmap.ic_launcher))
                                 .setIntent(launch)
                                 .build();
                 sm.requestPinShortcut(shortcut, null);
@@ -1677,7 +1718,7 @@ public final class BrowserActivity extends Activity {
             add.putExtra(Intent.EXTRA_SHORTCUT_INTENT, launch);
             add.putExtra(Intent.EXTRA_SHORTCUT_NAME, title);
             add.putExtra(Intent.EXTRA_SHORTCUT_ICON_RESOURCE,
-                    Intent.ShortcutIconResource.fromContext(this, R.drawable.ic_via_logo));
+                    Intent.ShortcutIconResource.fromContext(this, R.mipmap.ic_launcher));
             sendBroadcast(add);
         }
         GlassToast.makeText(this, R.string.via_desktop_shortcut_hint, GlassToast.LENGTH_SHORT).show();
@@ -1699,16 +1740,29 @@ public final class BrowserActivity extends Activity {
     }
 
     private void clearBrowserData() {
-        clearData(new HashSet<>(java.util.Arrays.asList("cache", "form", "history", "web_storage", "cookies")),
-                () -> GlassToast.makeText(this, R.string.via_data_cleared, GlassToast.LENGTH_SHORT).show());
+        Set<String> selected = new HashSet<>(java.util.Arrays.asList(
+                "cache", "form", "history", "web_storage", "cookies"));
+        com.example.cleanrecovery.ui.browser.BrowserDataCleaner.confirmGlobalClear(this, selected,
+                () -> clearData(selected, () -> GlassToast.makeText(
+                        this, R.string.via_data_cleared, GlassToast.LENGTH_SHORT).show()));
     }
+
+    private final Runnable historyOwner = () -> {
+        if (suggestPopup != null) suggestPopup.dismiss();
+        for (TabManager.Tab tab : tabs.all()) {
+            for (TabManager.Page page : tab.discardOtherPages()) destroyPage(page);
+            for (TabManager.Page page : tab.pages()) page.savedState = null;
+            TabState state = getState(tab);
+            if (state != null) {
+                state.search = null;
+                state.searchUrl = null;
+            }
+        }
+    };
 
     private void clearData(Set<String> flags, Runnable complete) {
         List<WebView> views = new ArrayList<>();
         for (TabManager.Tab tab : tabs.all()) {
-            if (flags.contains("history")) {
-                for (TabManager.Page page : tab.discardOtherPages()) destroyPage(page);
-            }
             for (TabManager.Page page : tab.pages()) if (page.webView != null) views.add(page.webView);
         }
         try {
@@ -1920,37 +1974,89 @@ public final class BrowserActivity extends Activity {
         return view;
     }
 
+    private String narration = "";
+    private int speechOffset;
+    private int speechEpoch;
+    private boolean speaking;
+
     private void readPageAloud() {
         TabManager.Tab tab = tabs.current();
         if (tab == null || tab.webView == null) return;
-        tab.webView.evaluateJavascript(
+        WebView source = tab.webView;
+        int generation = getState(tab).documentGeneration;
+        source.evaluateJavascript(
                 "(function(){var body=document.querySelector('.via-reader-body')||document.body;return (body&&body.innerText)||'';})()",
                 value -> {
+                    if (isDestroyed() || tabs.current() != tab || tab.webView != source
+                            || getState(tab).documentGeneration != generation) return;
                     String text = decodeJsString(value).trim();
                     if (text.isEmpty()) {
-                        GlassToast.makeText(this, R.string.via_read_aloud_empty,
-                                GlassToast.LENGTH_SHORT).show();
+                        GlassToast.makeText(this, R.string.via_read_aloud_empty, GlassToast.LENGTH_SHORT).show();
                         return;
                     }
-                    if (text.length() > 3900) text = text.substring(0, 3900);
-                    final String spoken = text;
-                    if (textToSpeech != null) {
-                        textToSpeech.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, "via-page");
-                        showReadAloudBar();
-                        return;
-                    }
-                    textToSpeech = new TextToSpeech(this, status -> {
-                        if (status == TextToSpeech.SUCCESS) {
-                            textToSpeech.setLanguage(Locale.getDefault());
-                            textToSpeech.speak(spoken, TextToSpeech.QUEUE_FLUSH,
-                                    null, "via-page");
-                            showReadAloudBar();
-                        } else {
-                            GlassToast.makeText(this, R.string.via_read_aloud_failed,
-                                    GlassToast.LENGTH_SHORT).show();
+                    if (readAloudBar != null) readAloudBar.dismiss();
+                    if (textToSpeech != null) { textToSpeech.stop(); textToSpeech.shutdown(); }
+                    narration = text;
+                    speechOffset = 0;
+                    int epoch = ++speechEpoch;
+                    textToSpeech = new TextToSpeech(this, status -> mainHandler.post(() -> {
+                        if (isDestroyed() || epoch != speechEpoch || textToSpeech == null) return;
+                        if (status != TextToSpeech.SUCCESS || textToSpeech.setLanguage(Locale.getDefault()) < 0) {
+                            reportSpeechError();
+                            return;
                         }
-                    });
+                        showReadAloudBar();
+                        speakNext();
+                    }));
                 });
+    }
+
+    private void reportSpeechError() {
+        if (readAloudBar != null) readAloudBar.dismiss();
+        GlassToast.makeText(this, R.string.via_read_aloud_failed, GlassToast.LENGTH_SHORT).show();
+    }
+
+    private void speakNext() {
+        if (textToSpeech == null || isDestroyed()) return;
+        if (speechOffset >= narration.length()) {
+            if (readAloudBar != null) readAloudBar.dismiss();
+            return;
+        }
+        int epoch = ++speechEpoch;
+        int start = speechOffset;
+        int end = Math.min(start + Math.min(420, TextToSpeech.getMaxSpeechInputLength()), narration.length());
+        if (end < narration.length()) {
+            for (int i = end - 1; i > start + 90; i--) {
+                if ("。.!！?？；\n".indexOf(narration.charAt(i)) >= 0) { end = i + 1; break; }
+            }
+            if (Character.isHighSurrogate(narration.charAt(end - 1))) end--;
+        }
+        final int next = end;
+        String id = "page-" + epoch;
+        speaking = true;
+        textToSpeech.setOnUtteranceProgressListener(new android.speech.tts.UtteranceProgressListener() {
+            @Override public void onStart(String token) {}
+            @Override public void onRangeStart(String token, int from, int to, int frame) {
+                mainHandler.post(() -> {
+                    if (epoch == speechEpoch && id.equals(token) && from >= 0 && start + from < next)
+                        speechOffset = start + from;
+                });
+            }
+            @Override public void onDone(String token) {
+                mainHandler.post(() -> {
+                    if (epoch != speechEpoch || !id.equals(token)) return;
+                    speechOffset = next;
+                    speakNext();
+                });
+            }
+            @Override public void onError(String token) {
+                mainHandler.post(() -> {
+                    if (epoch == speechEpoch && id.equals(token)) reportSpeechError();
+                });
+            }
+        });
+        if (textToSpeech.speak(narration.substring(start, next), TextToSpeech.QUEUE_FLUSH, null, id)
+                == TextToSpeech.ERROR) reportSpeechError();
     }
 
     private void printCurrentPage() {
@@ -2185,12 +2291,7 @@ public final class BrowserActivity extends Activity {
     }
 
     private String scriptConfiguration() {
-        java.util.List<String> names = prefs.scriptNames();
-        java.util.Collections.sort(names);
-        StringBuilder result = new StringBuilder(Boolean.toString(prefs.scriptsEnabled()));
-        for (String name : names) result.append(name).append('\u0000').append(prefs.isScriptEnabled(name))
-                .append('\u0000').append(prefs.scriptMatch(name)).append('\u0000').append(prefs.scriptExecutionCode(name)).append('\u0000');
-        return result.toString();
+        return prefs.scriptRevision();
     }
 
     private void openScriptSettings(String name) {
@@ -2470,7 +2571,12 @@ public final class BrowserActivity extends Activity {
         if (tab == null || tab.webView == null) return;
         String sourceUrl = tab.url == null ? "" : tab.url;
         String title = tab.title == null || tab.title.isEmpty() ? sourceUrl : tab.title;
-        File root = new File(getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS), "OfflinePages");
+        File documents = getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS);
+        if (documents == null || TextUtils.isEmpty(sourceUrl) || isHomeVisible()) {
+            GlassToast.makeText(this, R.string.via_save_failed, GlassToast.LENGTH_SHORT).show();
+            return;
+        }
+        File root = new File(documents, "OfflinePages");
         if (!root.exists() && !root.mkdirs()) {
             GlassToast.makeText(this, R.string.via_save_failed, GlassToast.LENGTH_SHORT).show();
             return;
@@ -2478,12 +2584,13 @@ public final class BrowserActivity extends Activity {
         String safeTitle = TextUtils.isEmpty(title) ? "page" : title;
         safeTitle = safeTitle.replaceAll("[\\/:*?\"<>|]", "_");
         if (safeTitle.length() > 48) safeTitle = safeTitle.substring(0, 48);
-        File target = new File(root, safeTitle + "-" + System.currentTimeMillis() + ".mht");
+        File target = new File(root, safeTitle + "-" + java.util.UUID.randomUUID() + ".mht");
         tab.webView.saveWebArchive(target.getAbsolutePath(), false, value -> {
-            if (value != null) {
-                dbHelper.addOfflinePage(title, sourceUrl, value);
+            if (target.getAbsolutePath().equals(value) && target.isFile() && target.length() > 0
+                    && dbHelper.addOfflinePage(title, sourceUrl, value)) {
                 GlassToast.makeText(this, getString(R.string.via_offline_saved_via), GlassToast.LENGTH_LONG).show();
             } else {
+                if (target.exists() && !target.delete()) Log.w(TAG, "Offline staging cleanup failed");
                 GlassToast.makeText(this, R.string.via_save_failed, GlassToast.LENGTH_SHORT).show();
             }
         });
@@ -2527,7 +2634,12 @@ public final class BrowserActivity extends Activity {
     }
 
     private void applyIncognitoMode(boolean enabled) {
+        dismissVideoChoices();
+        if (suggestPopup != null) suggestPopup.dismiss();
+        clearTabDraft();
         prefs.setIncognitoMode(enabled);
+        if (enabled) protectRetainedVideos();
+        buildHomeActions();
         for(TabManager.Tab tab:tabs.all())applySettings(tab.webView);
         GlassToast.makeText(this,prefs.incognitoMode()?R.string.via_incognito_started:R.string.via_incognito_exit,GlassToast.LENGTH_SHORT).show();
         applyToolbarMode();
@@ -2759,27 +2871,19 @@ public final class BrowserActivity extends Activity {
                 break;
             }
         }
-        if (resTab == null) {
-            // Bind the source before loading: interception and lifecycle callbacks need it immediately.
-            resTab = newTab(null, false);
-            TabState resState = getState(resTab);
-            if (resState != null) {
-                resState.resourceSourceId = cur.id;
-                resState.incognito = state.incognito;
-            }
-            resTab.title = title;
-            resTab.url = BrowserResourcePage.url(resTab.id);
-            applySettings(resTab.webView);
-            tabs.select(tabs.indexOf(resTab));
-            showTab(resTab);
-            resTab.webView.loadUrl(resTab.url);
-        } else {
-            resTab.title = title;
-            resTab.url = BrowserResourcePage.url(resTab.id);
-            tabs.select(tabs.indexOf(resTab));
-            showTab(resTab);
-            resTab.webView.loadUrl(resTab.url);
-        }
+        if (resTab == null) resTab = newTab(null, false);
+        TabState resource = getState(resTab);
+        resource.resourceSourceId = cur.id;
+        resource.resourceDocument = state.documentIdentity;
+        resource.resources = viaSniffer.candidates(cur.id);
+        resource.privateResource = !canPersistPage(cur);
+        if (resource.privateResource) resTab.protectSearchPage();
+        resTab.transientSession = cur.transientSession;
+        resTab.title = title;
+        resTab.url = BrowserResourcePage.url(resTab.id);
+        applySettings(resTab.webView);
+        showTab(resTab);
+        resTab.webView.loadUrl(resTab.url);
     }
 
     private void closeResourcePage(TabManager.Tab cur) {
@@ -2831,14 +2935,35 @@ public final class BrowserActivity extends Activity {
                     GlassToast.makeText(this, R.string.via_sniffer_no_player, GlassToast.LENGTH_SHORT).show();
                 }
             });
-            add.accept(R.string.via_menu_download, () -> confirmResourceDownload(log, url));
+            labels.add("另存原始文件或清单");
+            actions.add(() -> confirmResourceDownload(log, url));
+            TabManager.Tab handoffTab = handoffOwner(log);
+            if (handoffTab != null && handoffTab != log && canSelectVideo(log, handoffTab)
+                    && (handoffs.containsKey(handoffTab.id) || !log.transientSession)
+                    && ViaSnifferStateMachine.publicVideoUrl(url, true)) {
+                Object document = getState(handoffTab).documentIdentity;
+                Object menuDocument = getState(log).documentIdentity;
+                labels.add(log.transientSession ? "将此资源返回原视频任务" : "交给视频下载，解析后保存成片");
+                actions.add(() -> {
+                    if (handoffOwner(log) != handoffTab || getState(log).documentIdentity != menuDocument
+                            || getState(handoffTab).documentIdentity != document) {
+                        videoSourceUnavailable();
+                        return;
+                    }
+                    chooseVideo(log, url);
+                });
+            }
             add.accept(R.string.via_sniffer_clear, () -> new ViaDialogBuilder(this)
                     .setMessage(R.string.via_sniffer_clear_confirm)
                     .setNegativeButton(R.string.via_cancel, null)
                     .setPositiveButton(R.string.via_sniffer_clear, (dialog, which) -> {
                         TabState state = getState(log);
                         if (state == null || state.resourceSourceId < 0) return;
-                        viaSniffer.clear(state.resourceSourceId);
+                        TabManager.Tab source = tabs.find(state.resourceSourceId);
+                        if (source != null && getState(source) != null
+                                && getState(source).documentIdentity == state.resourceDocument)
+                            viaSniffer.clear(state.resourceSourceId);
+                        state.resources = java.util.Collections.emptyList();
                         log.webView.reload();
                     }).show());
             if (!flags.containsAll(java.util.Arrays.asList("bg_open", "new_tab", "copy_link", "share"))) {
@@ -2851,19 +2976,43 @@ public final class BrowserActivity extends Activity {
     }
 
     private void openResourceTab(TabManager.Tab log, String url, boolean foreground) {
-        TabManager.Tab opened = newTab(null, false);
-        getState(opened).incognito = getState(log).incognito;
-        opened.url = url;
-        applySettings(opened.webView);
-        if (foreground) {
-            tabs.select(tabs.indexOf(opened));
-            showTab(opened);
+        if (tabs.current() != log || log.webView == null || getState(log) == null) return;
+        openDerivedTab(log, url, foreground);
+    }
+
+    /** Inherit restrictions before the first request, never the private task handoff or its source ID. */
+    private TabManager.Tab openDerivedTab(TabManager.Tab origin, String url, boolean foreground) {
+        if (origin == null) return null;
+        TabState source = getState(origin);
+        if (source == null) return null;
+        boolean protect = source.privateResource || source.incognito || origin.privateSearch()
+                || prefs.effectiveIncognito(origin.url) || prefs.effectiveIncognito(url);
+        if (source.resourceSourceId >= 0) {
+            TabManager.Tab owner = handoffOwner(origin);
+            protect |= owner == null || !canPersistPage(owner);
+        } else {
+            protect |= !canPersistPage(origin);
         }
-        opened.webView.loadUrl(url);
+        TabManager.Tab opened = newTab(null, false);
+        opened.transientSession = origin.transientSession;
+        if (protect) {
+            opened.protectSearchPage();
+            getState(opened).privateResource = true;
+        }
+        opened.url = url == null ? "" : url;
+        applySettings(opened.webView, opened.url);
+        if (foreground) showTab(opened);
+        if (!opened.url.isEmpty()) opened.webView.loadUrl(opened.url);
+        updateTabBadge();
+        return opened;
     }
 
     private void confirmResourceDownload(TabManager.Tab log, String url) {
-        confirmFileDownload(url, globalDownloadUserAgent(), null, null, null, -1, log.title);
+        TabState state = getState(log);
+        TabManager.Tab source = state == null ? null : tabs.find(state.resourceSourceId);
+        String referer = source != null && canPersistPage(source) ? source.url : null;
+        confirmFileDownload(url, globalDownloadUserAgent(), referer, null, null, -1,
+                referer == null ? null : source.title);
     }
 
     private String globalDownloadUserAgent() {
@@ -2872,38 +3021,7 @@ public final class BrowserActivity extends Activity {
 
     private void confirmFileDownload(String url, String userAgent, String referer,
                                      String contentDisposition, String mimeType, long contentLength, String pageTitle) {
-        com.example.cleanrecovery.ui.browser.BrowserDownloadDialog.show(this, url, contentDisposition, mimeType, contentLength,
-                (filename, selectedMimeType) -> {
-                    String name = new File(filename).getName();
-                    if (name.isEmpty()) return;
-                    java.util.Map<String, String> headers = new java.util.LinkedHashMap<>();
-                    if (!TextUtils.isEmpty(userAgent)) headers.put("User-Agent", userAgent);
-                    if (!TextUtils.isEmpty(referer)) headers.put("Referer", referer);
-                    if (prefs.downloadManager() == 1) {
-                        try {
-                            android.app.DownloadManager.Request request = new android.app.DownloadManager.Request(Uri.parse(url));
-                            request.setTitle(name);
-                            request.setDestinationUri(Uri.fromFile(new File(getDownloadDir(), name)));
-                            request.setNotificationVisibility(android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-                            if (!TextUtils.isEmpty(selectedMimeType)) request.setMimeType(selectedMimeType);
-                            for (java.util.Map.Entry<String, String> header : headers.entrySet())
-                                request.addRequestHeader(header.getKey(), header.getValue());
-                            String cookie = android.webkit.CookieManager.getInstance().getCookie(url);
-                            if (!TextUtils.isEmpty(cookie)) request.addRequestHeader("Cookie", cookie);
-                            ((android.app.DownloadManager) getSystemService(DOWNLOAD_SERVICE)).enqueue(request);
-                            GlassToast.makeText(this, R.string.via_sniffer_download_queued, GlassToast.LENGTH_SHORT).show();
-                        } catch (Exception error) {
-                            GlassToast.makeText(this, error.getMessage(), GlassToast.LENGTH_SHORT).show();
-                        }
-                    } else {
-                        DownloadQueueManager queue = DownloadQueueManager.getInstance();
-                        queue.init(this);
-                        int id = queue.enqueue(url, selectedMimeType, referer, pageTitle, name, headers);
-                        if (id >= 0) startService(new Intent(this, BackgroundDownloadService.class));
-                        GlassToast.makeText(this, id < 0 ? R.string.via_sniffer_already_queued
-                                : R.string.via_sniffer_download_queued, GlassToast.LENGTH_SHORT).show();
-                    }
-                });
+        BrowserFileDownloads.confirm(this, url, userAgent, referer, contentDisposition, mimeType, contentLength, pageTitle);
     }
 
     private void updateSnifferButton() {
@@ -2973,26 +3091,6 @@ public final class BrowserActivity extends Activity {
         Intent it = new Intent(this, BrowserSiteSettingsActivity.class);
         it.putExtra(BrowserSiteSettingsActivity.EXTRA_HOST, host);
         startActivityForResult(it, REQ_SITE_SETTINGS);
-    }
-
-    private void toggleSiteCookies(String host) {
-        boolean off = !prefs.siteCookiesOff(host);
-        prefs.setSiteCookiesOff(host, off);
-        if (off) clearCookiesForCurrentUrl();
-        GlassToast.makeText(this, off ? R.string.via_site_cookies_off : R.string.via_site_cookies_on,
-                GlassToast.LENGTH_SHORT).show();
-    }
-
-    private void clearCookiesForCurrentUrl() {
-        TabManager.Tab cur = tabs.current();
-        if (cur == null || TextUtils.isEmpty(cur.url)) return;
-        clearCookiesForUrl(cur.url);
-    }
-
-    private void clearCookiesForUrl(String url) {
-        com.example.cleanrecovery.ui.browser.BrowserCookies.clear(this, url, success ->
-                GlassToast.makeText(this, success ? "已置空 " + hostFromUrl(url) + " 的 Cookies"
-                        : "Cookies 未完全清除", GlassToast.LENGTH_SHORT).show());
     }
 
     private void showSiteUserAgentDialog(String host) {
@@ -3239,6 +3337,10 @@ public final class BrowserActivity extends Activity {
         TabManager.Tab tab = tabs.current();
         if (tab == null || tab.url == null || !(tab.url.startsWith("https://") || tab.url.startsWith("http://"))
                 || !tab.webView.getSettings().getJavaScriptEnabled()) { showAiSheet(); return; }
+        if (!canPersistPage(tab)) {
+            GlassToast.makeText(this, "隐身网页不发送正文，也不保存 AI 对话", GlassToast.LENGTH_SHORT).show();
+            return;
+        }
         String url = tab.url, title = tab.webView.getTitle();
         int generation = getState(tab).documentGeneration;
         WebView sourceView = tab.webView;
@@ -3247,11 +3349,19 @@ public final class BrowserActivity extends Activity {
             String text;
             try { Object decoded = new org.json.JSONTokener(value).nextValue(); text = decoded instanceof String ? (String) decoded : ""; }
             catch (org.json.JSONException error) { text = ""; }
-            openAiChat(prefs.aiStore().topicForPage(url), new BrowserAiPrompt.Page(url, title, text));
+            if (!canPersistPage(tab) || !TextUtils.equals(url, tab.url)) return;
+            TabState document = getState(tab);
+            BrowserAiStore.Topic previous = prefs.aiStore().topicForPage(url);
+            if (previous == null || !previous.id.equals(document.aiTopic) || !text.equals(document.aiPageText))
+                previous = null;
+            openAiChat(previous, new BrowserAiPrompt.Page(url, title, text));
         });
     }
 
     private android.app.Dialog openAiChat(BrowserAiStore.Topic topic, BrowserAiPrompt.Page page) {
+        TabManager.Tab owner = page == null ? null : tabs.current();
+        TabState document = owner == null ? null : getState(owner);
+        int documentId = document == null ? -1 : document.documentGeneration;
         BrowserAiStore store = prefs.aiStore();
         String[] topicId = {topic == null ? null : topic.id};
         BrowserAiPrompt[] selectedPrompt = {null};
@@ -3361,6 +3471,12 @@ public final class BrowserActivity extends Activity {
                 GlassToast.makeText(this, "请先在 AI 设置中配置服务提供商和模型", GlassToast.LENGTH_SHORT).show();
                 return;
             }
+            if (page != null && (owner == null || tabs.current() != owner || owner.tag != document
+                    || document == null || document.documentGeneration != documentId || !canPersistPage(owner)
+                    || !TextUtils.equals(page.url, owner.url))) {
+                GlassToast.makeText(this, "网页已更新，请重新打开网页问答", GlassToast.LENGTH_SHORT).show();
+                return;
+            }
             final org.json.JSONArray requestMessages;
             String sentMessage = topicId[0] != null && selectedPrompt[0] != null
                     ? selectedPrompt[0].message(message) : message;
@@ -3369,7 +3485,11 @@ public final class BrowserActivity extends Activity {
                 String name = message.substring(0, Math.min(message.length(), 200)).replace('\n', ' ');
                 BrowserAiStore.Topic created = store.create(name, prompt);
                 topicId[0] = created.id; title.setText(created.name);
-                if (page != null) store.bindPage(created.id, page.url);
+                if (page != null) {
+                    store.bindPage(created.id, page.url);
+                    document.aiTopic = created.id;
+                    document.aiPageText = page.text;
+                }
                 selectedPrompt[0] = null;
                 renderPrompts[0].run();
                 String endpoint = prefs.aiEndpoint(), apiKey = prefs.aiApiKey(), model = prefs.aiModel();
@@ -3654,8 +3774,10 @@ public final class BrowserActivity extends Activity {
     private TabManager.Tab closeAndDestroyTab(int index) {
         if (index < 0 || index >= tabs.size()) return tabs.current();
         TabManager.Tab removed = tabs.all().get(index);
-        TabState removedState = getState(removed);
-        if (removedState != null && !removedState.incognito && removedState.resourceSourceId < 0
+        // Its WebView is detached before showTab can see which tab owned the draft.
+        if (removed == tabs.current()) clearTabDraft();
+        handoffs.remove(removed.id);
+        if (!removed.transientSession && canPersistPage(removed)
                 && removed.url != null && !removed.url.isEmpty()) {
             String closedUrl = removed.url;
             try {
@@ -3698,61 +3820,114 @@ public final class BrowserActivity extends Activity {
         applyToolbarMode();
     }
 
-    /** 截图：把当前 WebView 绘制到 Bitmap 并保存到下载目录。 */
+    private boolean screenshotBusy;
+
     private void captureScreenshot() {
-        TabManager.Tab cur = tabs.current();
-        if (cur == null || cur.webView == null) {
+        TabManager.Tab tab = tabs.current();
+        WebView view = tab == null ? null : tab.webView;
+        if (screenshotBusy || view == null || view.getWidth() <= 0 || view.getHeight() <= 0 || isHomeVisible()) {
             GlassToast.makeText(this, R.string.via_screenshot_failed, GlassToast.LENGTH_SHORT).show();
             return;
         }
-        WebView wv = cur.webView;
         try {
-            Bitmap bmp = Bitmap.createBitmap(wv.getWidth(), wv.getHeight(), Bitmap.Config.ARGB_8888);
-            android.graphics.Canvas c = new android.graphics.Canvas(bmp);
-            wv.draw(c);
-            File dir = getDownloadDir();
-            String name = "screenshot_" + System.currentTimeMillis() + ".png";
-            File out = new File(dir, name);
-            try (FileOutputStream fos = new FileOutputStream(out)) {
-                bmp.compress(Bitmap.CompressFormat.PNG, 100, fos);
-            }
-            GlassToast.makeText(this, getString(R.string.via_screenshot_saved, out.getAbsolutePath()),
-                    GlassToast.LENGTH_LONG).show();
-        } catch (Exception e) {
-            Log.e(TAG, "screenshot failed", e);
+            float scale = Math.min(1f, 2048f / Math.max(view.getWidth(), view.getHeight()));
+            Bitmap shot = Bitmap.createBitmap(Math.max(1, Math.round(view.getWidth() * scale)),
+                    Math.max(1, Math.round(view.getHeight() * scale)), Bitmap.Config.ARGB_8888);
+            android.graphics.Canvas canvas = new android.graphics.Canvas(shot);
+            canvas.scale(scale, scale);
+            canvas.translate(-view.getScrollX(), -view.getScrollY());
+            view.draw(canvas);
+            screenshotBusy = true;
+            executor.execute(() -> saveScreenshot(shot));
+        } catch (RuntimeException | OutOfMemoryError error) {
+            screenshotBusy = false;
             GlassToast.makeText(this, R.string.via_screenshot_failed, GlassToast.LENGTH_SHORT).show();
         }
     }
 
-    /** 查看源码：JS 取 outerHTML，AlertDialog 展示。 */
-    @SuppressLint("SetJavaScriptEnabled")
+    private void saveScreenshot(Bitmap shot) {
+        File staging = null;
+        String location = null;
+        try {
+            File directory = getDownloadDir();
+            File target = new File(directory, "screenshot_" + System.currentTimeMillis() + ".png");
+            staging = File.createTempFile(".browser-shot-", ".part", directory);
+            try (FileOutputStream stream = new FileOutputStream(staging)) {
+                if (!shot.compress(Bitmap.CompressFormat.PNG, 100, stream)) throw new java.io.IOException();
+                stream.getFD().sync();
+            }
+            com.example.cleanrecovery.util.NewFileCommit.publish(staging, target, staging.length());
+            location = target.getAbsolutePath();
+        } catch (java.io.IOException | RuntimeException error) {
+            Log.w(TAG, "Screenshot could not be saved");
+        } finally {
+            shot.recycle();
+            if (staging != null && staging.exists() && !staging.delete()) Log.w(TAG, "Screenshot staging cleanup failed");
+        }
+        String saved = location;
+        mainHandler.post(() -> {
+            screenshotBusy = false;
+            if (isDestroyed() || isFinishing()) return;
+            GlassToast.makeText(this, saved == null ? "截图未保存，请检查下载目录与可用空间"
+                    : getString(R.string.via_screenshot_saved, saved), GlassToast.LENGTH_LONG).show();
+        });
+    }
+
     private void showPageSource() {
-        TabManager.Tab cur = tabs.current();
-        if (cur == null || cur.url == null || cur.url.isEmpty()) {
+        TabManager.Tab tab = tabs.current();
+        if (tab == null || TextUtils.isEmpty(tab.url) || tab.webView == null) {
             GlassToast.makeText(this, R.string.browser_empty_hint, GlassToast.LENGTH_SHORT).show();
             return;
         }
-        final WebView wv = cur.webView;
-        wv.evaluateJavascript(
-                "(function(){try{return '<!doctype html>'+document.documentElement.outerHTML;"
-                        + "}catch(e){return String(e);}})();",
-                value -> {
-                    String src = decodeJsString(value);
-                    TextView tv = new TextView(this);
-                    tv.setText(src);
-                    tv.setTextSize(11);
-                    tv.setTypeface(android.graphics.Typeface.MONOSPACE);
-                    tv.setTextIsSelectable(true);
-                    ScrollView sc = new ScrollView(this);
-                    int pad = getResources().getDimensionPixelSize(R.dimen.space_md);
-                    sc.setPadding(pad, pad, pad, pad);
-                    sc.addView(tv);
-                    new ViaDialogBuilder(this)
-                            .setTitle(R.string.via_view_source_title)
-                            .setView(sc)
-                            .setPositiveButton(android.R.string.ok, null)
-                            .show();
-                });
+        if (!tab.webView.getSettings().getJavaScriptEnabled()) {
+            GlassToast.makeText(this, "网页脚本已禁用，无法读取文档源码", GlassToast.LENGTH_SHORT).show();
+            return;
+        }
+        WebView source = tab.webView;
+        int generation = getState(tab).documentGeneration;
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        TextView body = new TextView(this);
+        body.setTextSize(12);
+        body.setTypeface(android.graphics.Typeface.MONOSPACE);
+        body.setTextIsSelectable(true);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(body);
+        box.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        LinearLayout actions = new LinearLayout(this);
+        TextView back = readerControl("上一段");
+        TextView next = readerControl("下一段");
+        actions.addView(back, new LinearLayout.LayoutParams(0, dp(48), 1));
+        actions.addView(next, new LinearLayout.LayoutParams(0, dp(48), 1));
+        box.addView(actions);
+        int pad = dp(16);
+        box.setPadding(pad, 0, pad, 0);
+        box.setMinimumHeight(Math.min(dp(380), getResources().getDisplayMetrics().heightPixels / 2));
+        AlertDialog dialog = new ViaDialogBuilder(this).setTitle(R.string.via_view_source_title)
+                .setView(box).setPositiveButton(android.R.string.ok, null).show();
+        int[] offset = {0};
+        int chunk = 8192;
+        Runnable load = () -> {
+            if (tabs.current() != tab || tab.webView != source || generation != getState(tab).documentGeneration) {
+                dialog.dismiss();
+                return;
+            }
+            back.setEnabled(false);
+            next.setEnabled(false);
+            source.evaluateJavascript("('<!doctype html>'+document.documentElement.outerHTML).slice("
+                    + offset[0] + "," + (offset[0] + chunk + 1) + ")", raw -> {
+                if (!dialog.isShowing() || tabs.current() != tab || tab.webView != source
+                        || generation != getState(tab).documentGeneration) return;
+                String value = decodeJsString(raw);
+                body.setText(value.isEmpty() ? "未能读取文档" : value.substring(0, Math.min(chunk, value.length())));
+                scroll.scrollTo(0, 0);
+                back.setEnabled(offset[0] > 0);
+                next.setEnabled(value.length() > chunk);
+            });
+        };
+        back.setOnClickListener(v -> { offset[0] = Math.max(0, offset[0] - chunk); load.run(); });
+        next.setOnClickListener(v -> { offset[0] += chunk; load.run(); });
+        load.run();
     }
 
     /** 把 JS 回调返回的带引号字符串解码为原文（极简处理）。 */
@@ -3798,11 +3973,12 @@ public final class BrowserActivity extends Activity {
             return;
         }
         String name = cur.title != null && !cur.title.isEmpty() ? cur.title : cur.url;
+        String[] folderKey = {"根目录"};
         ViaUi.inputDialog(this, getString(R.string.via_menu_add_bookmark),
                 new ViaUi.InputField[]{
                         new ViaUi.InputField("名称", name),
                         new ViaUi.InputField("地址", cur.url),
-                        newBookmarkFolderField()
+                        newBookmarkFolderField(folderKey)
                 },
                 getString(R.string.via_add_to_home_fav), false,
                 null,
@@ -3811,7 +3987,10 @@ public final class BrowserActivity extends Activity {
                     String url = values[1].trim();
                     if (title.isEmpty()) title = url;
                     if (!url.isEmpty()) {
-                        dbHelper.addBookmark(title, url, values[2].trim());
+                        if (!dbHelper.addBookmark(title, url, folderKey[0])) {
+                            GlassToast.makeText(this, "未能保存书签，请重试", GlassToast.LENGTH_SHORT).show();
+                            return;
+                        }
                         if (toHome) prefs.dbHelper().addQuickLink(title, url);
                         GlassToast.makeText(this, R.string.via_bookmark_added_current,
                                 GlassToast.LENGTH_SHORT).show();
@@ -3820,18 +3999,18 @@ public final class BrowserActivity extends Activity {
     }
 
     /** 添加书签弹窗的目录行：弹出文件夹选择器（根目录/已有文件夹/新建文件夹…）。 */
-    private ViaUi.InputField newBookmarkFolderField() {
+    private ViaUi.InputField newBookmarkFolderField(String[] folderKey) {
         ViaUi.InputField field = new ViaUi.InputField("目录", "根目录");
-        field.onFieldClick = fieldView -> showFolderPicker(fieldView);
+        field.onFieldClick = fieldView -> showFolderPicker(fieldView, folderKey);
         return field;
     }
 
-    private void showFolderPicker(android.widget.EditText target) {
+    private void showFolderPicker(android.widget.EditText target, String[] folderKey) {
         List<String> folders = new ArrayList<>();
         folders.add("根目录");
         folders.addAll(dbHelper.listFolders());
         String[] options = new String[folders.size() + 1];
-        for (int i = 0; i < folders.size(); i++) options[i] = folders.get(i);
+        for (int i = 0; i < folders.size(); i++) options[i] = dbHelper.folderPath(folders.get(i));
         options[folders.size()] = "新建文件夹…";
         new ViaDialogBuilder(this)
                 .setTitle("选择目录")
@@ -3842,11 +4021,16 @@ public final class BrowserActivity extends Activity {
                                 (values, check) -> {
                                     String n = values[0].trim();
                                     if (!n.isEmpty()) {
-                                        dbHelper.addFolder(n);
-                                        target.setText(n);
+                                        String key = dbHelper.createFolder(n, "");
+                                        if (key != null) {
+                                            folderKey[0] = key;
+                                            target.setText(dbHelper.folderPath(key));
+                                        } else GlassToast.makeText(this, R.string.via_bk_folder_exists,
+                                                GlassToast.LENGTH_SHORT).show();
                                     }
                                 });
                     } else {
+                        folderKey[0] = folders.get(which);
                         target.setText(options[which]);
                     }
                 })
@@ -3882,11 +4066,12 @@ public final class BrowserActivity extends Activity {
         return button;
     }
 
-    /** VIA 壳三态切换：主页态 / 浏览态 / 地址编辑态；底栏常驻。 */
+    /** 内置首页共用顶部工具行，网页保留用户选择的位置。 */
     private void applyToolbarMode() {
         if (barHome == null || barPage == null || barEdit == null) return;
         if (!addressBarEditing && suggestPopup != null) suggestPopup.dismiss();
         boolean atHome = isHomeVisible();
+        updateHandoff();
         if (nightMask != null) {
             nightMask.setBackgroundColor((Math.round(255 * prefs.nightMaskStrength() / 100f) << 24));
             nightMask.setVisibility(prefs != null && prefs.nightMode() && prefs.nightMask()
@@ -3907,8 +4092,11 @@ public final class BrowserActivity extends Activity {
                 if (mode == 1) mode = 0;
                 else if (mode == 3) mode = 2;
             }
-            toolbarLayout.apply(customTabMode ? 0 : mode,
-                    customTabMode ? false : prefs.tabBarEnabled(), editing);
+            boolean landing = atHome && !customTabMode;
+            toolbarLayout.apply(customTabMode ? 0 : mode, !customTabMode && prefs.tabBarEnabled(), editing, landing);
+            updatePageDrawer();
+            findViewById(R.id.core_browser_address_dock).setVisibility(
+                    landing && !editing ? View.VISIBLE : View.GONE);
             if (atHome || editing || prefs.toolbarAutoHide() == 0) toolbarHidden = false;
             toolbarLayout.setHidden(fullscreen || toolbarHidden);
             updateToolbarReveal();
@@ -3916,7 +4104,7 @@ public final class BrowserActivity extends Activity {
         }
         barHome.setVisibility(!editing && atHome ? View.VISIBLE : View.GONE);
         barEdit.setVisibility(editing ? View.VISIBLE : View.GONE);
-        findViewById(R.id.browser_edit_scan).setVisibility(View.GONE);
+        findViewById(R.id.browser_edit_scan).setVisibility(editing && atHome ? View.VISIBLE : View.GONE);
         barPage.setVisibility(!editing && !atHome ? View.VISIBLE : View.GONE);
         if (engineAvatar != null) {
             engineAvatar.setVisibility(
@@ -3944,17 +4132,21 @@ public final class BrowserActivity extends Activity {
     private void applyToolbarColors() {
         if (toolbarLayout == null) return;
         TabManager.Tab tab = tabs.current();
-        int color = prefs.nightMode() ? Color.BLACK : Color.WHITE;
+        int color = prefs.nightMode() ? Color.BLACK : isHomeVisible() ? getColor(R.color.core_bg) : Color.WHITE;
         if (!prefs.nightMode() && prefs.adaptiveColor() && tab != null && !isHomeVisible()) {
             color = getState(tab).toolbarColor;
         }
         boolean light = androidx.core.graphics.ColorUtils.calculateLuminance(color) > .5;
-        toolbarLayout.setColors(color, light ? 0xff333333 : 0xffeeeeee);
+        toolbarLayout.setColors(color, isHomeVisible() && !prefs.nightMode()
+                ? getColor(R.color.core_text) : light ? 0xff333333 : 0xffeeeeee);
         ViewGroup activityContent = findViewById(android.R.id.content);
-        if (activityContent != null && activityContent.getChildCount() > 0)
-            activityContent.getChildAt(0).setBackgroundColor(color);
+        if (activityContent != null && activityContent.getChildCount() > 0) {
+            View windowRoot = activityContent.getChildAt(0);
+            if (isHomeVisible()) startPage.fillSystemInsets(windowRoot, color);
+            else windowRoot.setBackgroundColor(color);
+        }
         getWindow().setStatusBarColor(color);
-        getWindow().setNavigationBarColor(color);
+        getWindow().setNavigationBarColor(isHomeVisible() ? startPage.bottomColor() : color);
         int flags = getWindow().getDecorView().getSystemUiVisibility();
         int lightFlags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
         if (Build.VERSION.SDK_INT >= 26) lightFlags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
@@ -4201,30 +4393,30 @@ public final class BrowserActivity extends Activity {
             return;
         }
 
-        SearchEngines.SearchResult res = SearchEngines.parseSearchResult(url);
-        if (res != null) {
-            showSearchEngineSwitcher = true;
-            lastSearchQuery = res.query;
-            activeSearchEngine = res.engine;
-        } else if (showSearchEngineSwitcher && !TextUtils.isEmpty(lastSearchQuery)) {
-            if (activeSearchEngine < 0) {
-                activeSearchEngine = prefs.searchEngine();
-            }
-        } else {
-            showSearchEngineSwitcher = false;
+        TabManager.Tab owner = tabs.current();
+        TabState state = owner == null ? null : getState(owner);
+        if (state == null || !TextUtils.equals(owner.url, url)) {
+            searchToolbarContainer.setVisibility(View.GONE);
+            return;
+        }
+        SearchEngines.SearchResult result = SearchEngines.parseSearchResult(url);
+        if (result == null && TextUtils.equals(state.searchUrl, url)) result = state.search;
+        bindSearch(url, result);
+        if (result == null || TextUtils.isEmpty(result.query)) {
             searchToolbarContainer.setVisibility(View.GONE);
             return;
         }
 
         searchToolbarContainer.setVisibility(View.VISIBLE);
-        rebuildSearchEngineRow();
+        rebuildSearchEngineRow(owner.id, result.engine);
     }
 
     private void maybeAddBottomSearchEngineRow(LinearLayout root) {
         // 保留方法名以兼容旧调用
     }
 
-    private void rebuildSearchEngineRow() {
+    private void rebuildSearchEngineRow(int ownerId, int activeEngine) {
+        final int version = ++searchToolbarVersion;
         updateSearchHints();
         if (searchToolbarChips == null || prefs == null) return;
         ImageView settings = findViewById(R.id.browser_search_toolbar_settings);
@@ -4247,20 +4439,20 @@ public final class BrowserActivity extends Activity {
             if (engine == SearchEngines.CUSTOM && prefs.customSearchList().isEmpty()) continue;
             TextView chip = addSearchToolbarChip(engine == SearchEngines.CUSTOM
                             ? prefs.customSearchTitle() : SearchEngines.label(engine),
-                    engine == activeSearchEngine, night, accentColor);
+                    engine == activeEngine, night, accentColor);
 
             final int targetEngine = engine;
             chip.setOnClickListener(v -> {
-                if (targetEngine == activeSearchEngine) return;
-                activeSearchEngine = targetEngine;
-                updateSearchHints();
-                rebuildSearchEngineRow();
-                if (!TextUtils.isEmpty(lastSearchQuery)) {
-                    String searchUrl = SearchEngines.buildSearchUrl(
-                            targetEngine, lastSearchQuery, prefs.searchPrefix());
-                    showSearchEngineSwitcher = true;
-                    loadUrlInCurrentKeepingSearchSwitcher(searchUrl);
-                }
+                // A delayed click from a replaced toolbar must not navigate a different tab.
+                TabManager.Tab current = tabs.current();
+                if (current == null || current.id != ownerId || version != searchToolbarVersion
+                        || !searchToolbarContainer.isShown()) return;
+                TabState page = getState(current);
+                if (page == null || page.search == null || targetEngine == page.search.engine
+                        || !TextUtils.equals(page.searchUrl, current.url)) return;
+                String query = page.search.query;
+                String searchUrl = SearchEngines.buildSearchUrl(targetEngine, query, prefs.searchPrefix());
+                loadUrlInCurrentKeepingSearchSwitcher(searchUrl, targetEngine, query);
             });
         }
         searchToolbarChips.addView(settings, new LinearLayout.LayoutParams(dp(48), -1));
@@ -4296,7 +4488,7 @@ public final class BrowserActivity extends Activity {
     }
 
     private void updateSearchHints() {
-        String hint = getString(R.string.via_search_hint_simple);
+        String hint = getString(R.string.core_browser_search_prompt);
         if (urlInput != null) urlInput.setHint(hint);
         if (homeSearch != null) homeSearch.setHint(hint);
     }
@@ -4365,7 +4557,6 @@ public final class BrowserActivity extends Activity {
         int current = tabs.currentIndex();
         List<TabManager.Tab> all = tabs.all();
         for (int i = 0; i < all.size(); i++) {
-            final int index = i;
             TabManager.Tab t = all.get(i);
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
@@ -4398,25 +4589,26 @@ public final class BrowserActivity extends Activity {
             close.setBackgroundResource(R.drawable.bg_via_toolbar_button);
             close.setPadding(dp(10), dp(10), dp(10), dp(10));
             close.setOnClickListener(v -> {
-                TabManager.Tab closed = closeAndDestroyTab(index);
+                int position = tabs.indexOf(t);
+                if (position < 0) { rebuildTabSheet(listBox, dlg); return; }
+                boolean wasCurrent = tabs.current() == t;
+                TabManager.Tab closed = closeAndDestroyTab(position);
                 if (closed == null) {
                     dlg.dismiss();
                     tabSheet = null;
-                    newTab(prefs.homeUrl());
-                    showHome();
+                    newTab("");
                 } else {
                     updateTabBadge();
-                    if (index == current) showTab(closed);
+                    if (wasCurrent) showTab(closed);
                     rebuildTabSheet(listBox, dlg);
                 }
             });
-            row.addView(close, new LinearLayout.LayoutParams(dp(44), dp(44)));
+            row.addView(close, new LinearLayout.LayoutParams(dp(48), dp(48)));
 
             row.setOnClickListener(v -> {
                 dlg.dismiss();
                 tabSheet = null;
-                tabs.select(index);
-                showTab(tabs.current());
+                showTab(t);
                 updateTabBadge();
             });
             listBox.addView(row, new LinearLayout.LayoutParams(-1, -2));
@@ -4433,20 +4625,12 @@ public final class BrowserActivity extends Activity {
         if (com.example.cleanrecovery.ui.browser.BrowserInternalUrls.isHome(url)) url = "";
         if (!TextUtils.isEmpty(url)) hasRestorableClosedTab = false;
         WebView webView = createWebView();
-        // TabManager.newTab 会把 currentIndex 指向新标签；后台打开需还原本位
-        int prevIndex = tabs.currentIndex();
-        TabManager.Tab tab = tabs.newTab(webView);
-        TabState state = new TabState(createSniffer(tab, webView));
+        TabManager.Tab tab = tabs.newTab(webView, switchTo);
+        TabState state = new TabState();
         tab.tag = state;
         tab.url=url==null?"":url;
         applySettings(webView,tab.url);
         attachClients(tab, state);
-        // WebView 创建后立即按当前代理状态路由
-        try {
-            ProxyRouter.applyProxy(webView);
-        } catch (Exception e) {
-            Log.w(TAG, "applyProxy on newTab failed: " + e.getMessage());
-        }
         if (url != null && !url.isEmpty()) {
             webView.loadUrl(url);
         }
@@ -4459,8 +4643,8 @@ public final class BrowserActivity extends Activity {
                 showHome();
             }
         } else {
-            tabs.select(prevIndex);
             updateTabBadge();
+            retention.request();
         }
         return tab;
     }
@@ -4520,6 +4704,7 @@ public final class BrowserActivity extends Activity {
                     }
                 }
                 if (s != null) {
+                    s.pendingScrollUrl = null;
                     s.lastTouchTimeMs = android.os.SystemClock.elapsedRealtime();
                     WebView.HitTestResult hr = webView.getHitTestResult();
                     if (hr != null) s.lastHitType = hr.getType();
@@ -4557,7 +4742,6 @@ public final class BrowserActivity extends Activity {
                 restoreRetainedPage(tab);
                 applyDocumentSettings(tab.webView, tab.webView.getUrl());
                 tab.webView.onResume();
-                tab.webView.evaluateJavascript("document.querySelectorAll('[via-data-playing]').forEach(function(e){e.removeAttribute('via-data-playing');e.play()})", null);
                 viaSniffer.activatePage(tab.id, System.identityHashCode(tab.webView));
                 trimRetainedPages(tab);
                 if (tabs.current() == tab) {
@@ -4570,39 +4754,94 @@ public final class BrowserActivity extends Activity {
 
     private void pausePage(WebView webView) {
         TabManager.Tab tab = tabForPage(webView);
-        if (tab != null) tab.pageFor(webView).lastActiveMs = android.os.SystemClock.elapsedRealtime();
-        if (webView.getProgress() < 100) webView.stopLoading();
-        webView.evaluateJavascript("document.querySelectorAll('video,audio').forEach(function(e){if(!e.paused){e.pause();e.setAttribute('via-data-playing','true')}})", null);
+        if (tab == null) return;
+        TabManager.Page page = tab.pageFor(webView);
+        page.lastActiveMs = android.os.SystemClock.elapsedRealtime();
+        page.pauseGeneration++;
+        // Switching tabs is not an upload cancellation. Preserve the existing media pause/resume pair.
+        if (webView.getProgress() == 100 && !TextUtils.isEmpty(page.url)) {
+            webView.evaluateJavascript("document.querySelectorAll('video,audio').forEach(function(e){"
+                    + "if(!e.paused){e.pause();e.setAttribute('via-data-playing','true')}})", null);
+        }
         webView.onPause();
+    }
+
+    private boolean canReleasePage(TabManager.Tab tab, TabManager.Page page) {
+        WebView view = page.webView;
+        if (isDestroyed() || isFinishing() || view == null || view == uploadOwner
+                || !(page.tag instanceof TabState) || !isSessionAddress(page.url)) return false;
+        TabState state = (TabState) page.tag;
+        if (state.uploadDelivered || state.resourceSourceId >= 0) return false;
+        TabManager.Tab current = tabs.current();
+        if (tab.webView == view && (current == tab || (current != null && getState(current) != null
+                && getState(current).resourceSourceId == tab.id))) return false;
+        if (TextUtils.isEmpty(page.url)) {
+            return !state.popupWindow && TextUtils.isEmpty(view.getUrl())
+                    && !view.canGoBack() && !view.canGoForward();
+        }
+        return view.getProgress() == 100 && TextUtils.equals(view.getUrl(), page.url);
+    }
+
+    private boolean freezePage(TabManager.Tab tab, TabManager.Page page) {
+        WebView view = page.webView;
+        TabState state = (TabState) page.tag;
+        boolean selected = tab.webView == view;
+        if (!TextUtils.isEmpty(page.url)) {
+            Bundle saved = new Bundle();
+            try {
+                android.webkit.WebBackForwardList history = view.saveState(saved);
+                if (history == null || history.getCurrentItem() == null || saved.isEmpty()
+                        || !TextUtils.equals(page.url, history.getCurrentItem().getUrl())) return false;
+            } catch (RuntimeException error) {
+                Log.w(TAG, "Cannot preserve background page");
+                return false;
+            }
+            page.savedState = saved;
+        }
+        if (state.incognito || state.privateResource || prefs.effectiveIncognito(page.url)
+                || (selected && !canPersistPage(tab))) page.protectSearchPage();
+        if (state.pendingScrollUrl == null) {
+            page.scrollX = view.getScrollX();
+            page.scrollY = view.getScrollY();
+        }
+        if (view instanceof BrowserWebView)
+            page.forwardHistoryBudget = ((BrowserWebView) view).forwardHistoryBudget();
+        destroyPage(page);
+        if (selected) {
+            tab.restoreCurrentView(null);
+            tab.tag = null;
+        }
+        return true;
+    }
+
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (retention != null && level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
+                && level != android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) retention.memoryPressure();
+    }
+
+    @Override public void onLowMemory() {
+        super.onLowMemory();
+        if (retention != null) retention.memoryPressure();
     }
 
     private void destroyPage(TabManager.Page page) {
         if (page.webView == null) return;
+        if (page.tag instanceof TabState) ((TabState) page.tag).documentIdentity = new Object();
+        if (uploadOwner == page.webView) finishPageUpload(null);
         for (TabManager.Tab tab : tabs.all()) viaSniffer.removePage(tab.id, System.identityHashCode(page.webView));
         webContainer.removeView(page.webView);
         page.webView.stopLoading();
         page.webView.setWebChromeClient(null);
         page.webView.setWebViewClient(null);
         page.webView.destroy();
+        page.webView = null;
+        page.tag = null;
+        page.pauseGeneration++;
     }
 
-    /** Via releases distant/old renderers while retaining their navigable state. */
     private void trimRetainedPages(TabManager.Tab tab) {
-        long now = android.os.SystemClock.elapsedRealtime();
-        List<TabManager.Page> pages = tab.pages();
-        int current = tab.pageIndex();
-        for (int index = 0; index < pages.size(); index++) {
-            TabManager.Page page = pages.get(index);
-            if (index == current || page.webView == null) continue;
-            if (index >= current - 3 && index <= current + 2 && now - page.lastActiveMs <= 300000) continue;
-            page.savedState = new Bundle();
-            page.webView.saveState(page.savedState);
-            page.scrollX = page.webView.getScrollX();
-            page.scrollY = page.webView.getScrollY();
-            destroyPage(page);
-            page.webView = null;
-            page.tag = null;
-        }
+        if (tabs.indexOf(tab) >= 0) retention.request();
     }
 
     private void restoreRetainedPage(TabManager.Tab tab) {
@@ -4610,18 +4849,42 @@ public final class BrowserActivity extends Activity {
         TabManager.Page page = tab.pages().get(tab.pageIndex());
         WebView view = createWebView();
         tab.restoreCurrentView(view);
-        tab.tag = new TabState(createSniffer(tab, view));
+        tab.tag = new TabState();
         attachClients(tab, getState(tab));
-        ProxyRouter.applyProxy(view);
         applySettings(view, page.url);
-        android.webkit.WebBackForwardList restored = page.savedState == null ? null : view.restoreState(page.savedState);
-        boolean fallback = restored == null || restored.getCurrentItem() == null
-                || TextUtils.isEmpty(restored.getCurrentItem().getUrl());
-        if (fallback && !TextUtils.isEmpty(page.url)) view.loadUrl(page.url);
-        if (page.scrollX != 0 || page.scrollY != 0) view.postDelayed(() -> {
-            if (tab.webView == view && view.getScrollY() <= 1000) view.scrollTo(page.scrollX, page.scrollY);
-        }, fallback ? 500 : 100);
-        page.savedState = null;
+        TabState state = getState(tab);
+        if (page.scrollX != 0 || page.scrollY != 0) state.pendingScrollUrl = page.url;
+        android.webkit.WebBackForwardList restored = null;
+        if (page.savedState != null) {
+            try {
+                restored = view.restoreState(page.savedState);
+            } catch (RuntimeException invalid) {
+                Log.w(TAG, "Cannot restore page history, reloading its address");
+            }
+            page.savedState = null;
+        }
+        if (restored == null || restored.getCurrentItem() == null
+                || TextUtils.isEmpty(restored.getCurrentItem().getUrl())) {
+            if (!TextUtils.isEmpty(page.url)) view.loadUrl(page.url);
+        } else if (view instanceof BrowserWebView) {
+            ((BrowserWebView) view).restoreForwardHistoryBudget(page.forwardHistoryBudget);
+        }
+    }
+
+    private void restorePageScroll(TabManager.Tab tab, TabState state, WebView view, String url) {
+        if (!state.scrollReady || state.pendingScrollUrl == null || !state.pendingScrollUrl.equals(url)
+                || tabs.current() != tab || tab.webView != view) return;
+        Object document = state.documentIdentity;
+        TabManager.Page page = tab.pageFor(view);
+        view.postVisualStateCallback(state.documentGeneration, new WebView.VisualStateCallback() {
+            @Override public void onComplete(long requestId) {
+                if (isDestroyed() || tabs.current() != tab || tab.webView != view || tab.tag != state
+                        || document != state.documentIdentity || !url.equals(state.pendingScrollUrl)
+                        || !url.equals(view.getUrl())) return;
+                state.pendingScrollUrl = null;
+                view.scrollTo(page.scrollX, page.scrollY);
+            }
+        });
     }
 
     private boolean retainPageForNavigation(TabManager.Tab tab, String target, boolean nonGestureOrRedirect) {
@@ -4631,24 +4894,26 @@ public final class BrowserActivity extends Activity {
 
     private void navigateToPage(TabManager.Tab tab, String target, boolean fromLink) {
         if (com.example.cleanrecovery.ui.browser.BrowserInternalUrls.isHome(target)) {
-            tab.url = "";
             if (tabs.current() == tab) showHome();
+            else tab.url = "";
             return;
         }
         WebView previous = tab.webView;
         if (target.regionMatches(true, 0, "javascript:", 0, 11)) { previous.loadUrl(target); return; }
         if (!fromLink && target.equals(previous.getUrl())) { previous.reload(); return; }
-        if (!TextUtils.isEmpty(previous.getUrl()) && retainPageForNavigation(tab, target, false)) {
-            String referer = fromLink ? previous.getUrl() : null;
+        // Never put a new public address into a private search's native history. Its Back
+        // entry must retain the original page identity even with retained pages disabled.
+        if (tab.privateSearch() || (!TextUtils.isEmpty(previous.getUrl())
+                && retainPageForNavigation(tab, target, false))) {
+            String referer = fromLink && canPersistPage(tab) ? previous.getUrl() : null;
             if (previous instanceof BrowserWebView) ((BrowserWebView) previous).truncateForwardHistory();
             pausePage(previous);
             WebView next = createWebView();
             for (TabManager.Page discarded : tab.appendPage(next)) destroyPage(discarded);
-            TabState state = new TabState(createSniffer(tab, next));
+            TabState state = new TabState();
             tab.tag = state;
             tab.url = target;
             attachClients(tab, state);
-            ProxyRouter.applyProxy(next);
             java.util.Map<String, String> headers = new java.util.HashMap<>();
             if (referer != null && !target.contains(".aliyundrive.net/")) headers.put("Referer", referer);
             next.loadUrl(target, headers);
@@ -4671,13 +4936,16 @@ public final class BrowserActivity extends Activity {
 
     private void handleWebDownload(WebView source, String url, String userAgent, String contentDisposition,
                                    String mimeType, long contentLength) {
-        if (TextUtils.isEmpty(url)) return;
+        TabManager.Tab owner = tabForPage(source);
+        if (TextUtils.isEmpty(url) || owner == null || tabs.current() != owner) return;
         if (offerUserScript(url)) return;
         String referer = source.getUrl();
         if (TextUtils.isEmpty(referer) || url.equals(referer)) {
             referer = source instanceof BrowserWebView ? ((BrowserWebView)source).getNavigationReferer() : null;
         }
-        confirmFileDownload(url, userAgent, referer, contentDisposition, mimeType, contentLength, source.getTitle());
+        boolean ordinary = canPersistPage(owner);
+        confirmFileDownload(url, userAgent, ordinary ? referer : null, contentDisposition, mimeType, contentLength,
+                ordinary ? source.getTitle() : null);
     }
 
     /**
@@ -4742,12 +5010,12 @@ public final class BrowserActivity extends Activity {
         switch (act) {
             case "bg_open":
                 if (TextUtils.isEmpty(linkUrl)) return;
-                newTab(linkUrl, false);
+                openDerivedTab(tabs.current(), linkUrl, false);
                 GlassToast.makeText(this, R.string.via_opened_bg, GlassToast.LENGTH_SHORT).show();
                 break;
             case "new_tab":
                 if (TextUtils.isEmpty(linkUrl)) return;
-                newTab(linkUrl, true);
+                openDerivedTab(tabs.current(), linkUrl, true);
                 break;
             case "copy_link":
                 if (TextUtils.isEmpty(linkUrl)) return;
@@ -4772,7 +5040,7 @@ public final class BrowserActivity extends Activity {
                 break;
             case "view_image":
                 if (TextUtils.isEmpty(imageUrl)) return;
-                newTab(imageUrl, true);
+                openDerivedTab(tabs.current(), imageUrl, true);
                 break;
             case "save_image":
                 if (TextUtils.isEmpty(imageUrl)) return;
@@ -4865,34 +5133,40 @@ public final class BrowserActivity extends Activity {
         });
     }
 
-    /** 保存图片：系统 DownloadManager 落入公共 Pictures 目录。 */
     private void saveImageToGallery(String imageUrl) {
-        try {
-            String name = imageUrl.substring(imageUrl.lastIndexOf('/') + 1);
-            int q = name.indexOf('?');
-            if (q > 0) name = name.substring(0, q);
-            if (name.isEmpty()) name = "image_" + System.currentTimeMillis() + ".jpg";
-            android.app.DownloadManager.Request req = new android.app.DownloadManager.Request(
-                    Uri.parse(imageUrl));
-            req.setDestinationInExternalPublicDir(android.os.Environment.DIRECTORY_PICTURES, name);
-            req.setNotificationVisibility(android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-            android.app.DownloadManager dm = (android.app.DownloadManager) getSystemService(DOWNLOAD_SERVICE);
-            if (dm != null) {
-                dm.enqueue(req);
-                GlassToast.makeText(this, R.string.via_sniffer_download_started, GlassToast.LENGTH_SHORT).show();
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "saveImage failed: " + e.getMessage());
-            GlassToast.makeText(this, R.string.via_sniffer_download_started, GlassToast.LENGTH_SHORT).show();
-        }
+        BrowserFileDownloads.enqueue(this, imageUrl, null, null, globalDownloadUserAgent(), null, null, true);
     }
 
     /** 应用设置（UA/JS/图片/夜间）。 */
     @SuppressLint("SetJavaScriptEnabled")
     private void applySettings(WebView webView) {
+        if (webView == null) return;
         String url=webView.getUrl();
         if(TextUtils.isEmpty(url))for(TabManager.Tab tab:tabs.all())if(tab.webView==webView){url=tab.url;break;}
         applySettings(webView,url);
+    }
+
+    private void protectRetainedVideos() {
+        for (TabManager.Tab tab : tabs.all()) {
+            for (TabManager.Page page : tab.pages()) {
+                if (page.webView != null && page.tag instanceof TabState)
+                    protectVideoDocument(tab, page.webView, (TabState) page.tag);
+            }
+        }
+    }
+
+    private void protectVideoDocument(TabManager.Tab tab, WebView view, TabState state) {
+        synchronized (viaSniffer) {
+            if (state.privateVideoDocument) return;
+            state.privateVideoDocument = true;
+            if (view == tab.webView) viaSniffer.clear(tab.id);
+            else viaSniffer.removePage(tab.id, System.identityHashCode(view));
+            synchronized (state.networkLog) { state.networkLog.clear(); }
+        }
+        if (tabs.current() == tab && view == tab.webView) {
+            dismissVideoChoices();
+            updateSnifferButton();
+        }
     }
 
     private void applyDocumentSettings(WebView webView, String url) {
@@ -4903,7 +5177,12 @@ public final class BrowserActivity extends Activity {
                 if(state.resourceSourceId>=0 && isResourcePage(candidate,url))for(TabManager.Tab source:tabs.all())if(source.id==state.resourceSourceId) {
                     incognito=prefs.effectiveIncognito(source.url);break;
                 }
+                incognito |= state.privateResource;
+                if (tabs.current() == candidate && state.incognito != incognito && suggestPopup != null) {
+                    suggestPopup.dismiss();
+                }
                 state.incognito=incognito;
+                if (incognito || prefs.incognitoMode()) protectVideoDocument(candidate, webView, state);
             }
             break;
         }
@@ -4972,6 +5251,7 @@ public final class BrowserActivity extends Activity {
     }
 
     private void applyTextZoom(WebView webView, int zoom) {
+        if (webView == null) return;
         webView.getSettings().setTextZoom(zoom);
     }
 
@@ -5006,54 +5286,51 @@ public final class BrowserActivity extends Activity {
     /** Apply the supported WebView darkening API and Via page stylesheet. */
     @SuppressLint("SetJavaScriptEnabled")
     private void applyDarkMode(WebView webView, boolean on) {
+        if (webView == null) return;
         com.example.cleanrecovery.ui.browser.BrowserNightMode.apply(webView, on);
     }
 
-    /** 为标签创建嗅探器（回调更新该标签状态与 UI）。 */
-    private MediaSniffer createSniffer(TabManager.Tab tab, WebView pageView) {
-        return new MediaSniffer(new MediaSniffer.SnifferCallback() {
-            @Override
-            public void onMediaFound(MediaSniffer.MediaResource resource) {
-                // 资源嗅探展示已改为整页日志（BrowserSnifferActivity）；媒体下载走自动嗅探入队
+    // Page lifecycle only. The request list is maintained exclusively by viaSniffer.
+    private void pageStarted(TabManager.Tab tab, WebView pageView, String url) {
+        TabState document = getState(tab);
+        if (document == null || tab.webView != pageView) return;
+        Object identity = document.documentIdentity;
+        mainHandler.post(() -> {
+            if (tab.webView != pageView || !TextUtils.equals(tab.url, url) || isDestroyed()
+                    || tab.tag != document || document.documentIdentity != identity) return;
+            // 后台标签也在加载：tab.url 必须同步，否则切回时 showTab 会误判主页态
+            tab.url = url;
+            if (tabs.current() == tab) {
+                hideHome();
+                applyToolbarMode();
+                progressbar.setVisibility(View.VISIBLE);
+                progressbar.setProgress(0);
             }
+        });
+    }
 
-            @Override
-            public void onPageStarted(String url) {
-                mainHandler.post(() -> {
-                    if (tab.webView != pageView || !TextUtils.equals(tab.url, url)) return;
-                    // 后台标签也在加载：tab.url 必须同步，否则切回时 showTab 会误判主页态
-                    tab.url = url;
-                    String startedHost = BrowserPrefs.siteKey(url);
-                    if (prefs.siteSettingsEnabled(startedHost) && prefs.siteCookiesOff(startedHost)) clearCookiesForCurrentUrl();
-                    if (tabs.current() == tab) {
-                        hideHome();
-                        applyToolbarMode();
-                        progressbar.setVisibility(View.VISIBLE);
-                        progressbar.setProgress(0);
-                    }
-                });
+    private void pageFinished(TabManager.Tab tab, WebView pageView, String url) {
+        TabState document = getState(tab);
+        if (document == null || tab.webView != pageView) return;
+        Object identity = document.documentIdentity;
+        mainHandler.post(() -> {
+            if (tab.webView != pageView || !TextUtils.equals(tab.url, url) || isDestroyed()
+                    || tab.tag != document || document.documentIdentity != identity) return;
+            tab.url = url;
+            String title = tab.webView.getTitle();
+            if (title != null) tab.title = title;
+            sampleToolbarColor(tab, url);
+            if (document.recordedDocument != identity && !tab.transientSession && canPersistPage(tab)) {
+                document.recordedDocument = identity;
+                dbHelper.recordHistory(title, url);
             }
-
-            @Override
-            public void onPageFinished(String url) {
-                mainHandler.post(() -> {
-                    if (tab.webView != pageView || !TextUtils.equals(tab.url, url)) return;
-                    tab.url = url;
-                    String title = tab.webView.getTitle();
-                    if (title != null) tab.title = title;
-                    sampleToolbarColor(tab, url);
-                    if (!prefs.effectiveIncognito(url)) {
-                        dbHelper.recordHistory(title, url);
-                    }
-                    applyDarkMode(tab.webView, prefs.nightMode() && prefs.forceDarkPages());
-                    applyAdBlockCss(tab.webView, url);
-                    if (tabs.current() == tab) {
-                        urlInput.setText(url);
-                        updateNavButtons(tab);
-                        progressbar.setVisibility(View.GONE);
-                        applyToolbarMode();
-                    }
-                });
+            applyDarkMode(tab.webView, prefs.nightMode() && prefs.forceDarkPages());
+            applyAdBlockCss(tab.webView, url);
+            if (tabs.current() == tab) {
+                if (!addressBarEditing) urlInput.setText(url);
+                updateNavButtons(tab);
+                progressbar.setVisibility(View.GONE);
+                applyToolbarMode();
             }
         });
     }
@@ -5068,12 +5345,77 @@ public final class BrowserActivity extends Activity {
                 // 点击来源采集（document-start + WebMessage；守卫的证据源）
                 state.clickCollector = new PageClickCollector(null);
                 state.clickCollector.install(tab.webView);
+        final WebView attached = tab.webView;
         WebViewClient viaClient = new WebViewClient() {
+            @Override public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
+                TabManager.Page page = tab.pageFor(view);
+                if (page == null) return true;
+                boolean active = tab.webView == view;
+                boolean visible = active && tabs.current() == tab;
+                if (state.incognito || state.privateResource) page.protectSearchPage();
+                state.documentIdentity = new Object();
+                if (uploadOwner == view) finishPageUpload(null);
+                if (visible && fullscreenVideoView != null) exitFullscreenVideo();
+                if (active) {
+                    tab.restoreCurrentView(null);
+                    tab.tag = null;
+                }
+                page.tag = null;
+                page.webView = null;
+                page.savedState = null;
+                page.pauseGeneration++;
+                viaSniffer.removePage(tab.id, System.identityHashCode(view));
+                webContainer.removeView(view);
+                view.destroy();
+                retention.request();
+                if (visible && !isDestroyed() && !isFinishing()) {
+                    String target = tab.url;
+                    tab.url = "";
+                    tab.title = "";
+                    showTab(tab);
+                    new ViaDialogBuilder(BrowserActivity.this)
+                            .setTitle("网页进程已结束")
+                            .setMessage("当前网页已停止，未提交的内容可能已丢失。")
+                            .setNegativeButton("留在主页", null)
+                            .setPositiveButton("重新加载", (dialog, which) -> {
+                                if (tabs.current() == tab && TextUtils.isEmpty(tab.url) && isSessionAddress(target)
+                                        && !isResourcePage(tab, target)) loadUrlInCurrent(target);
+                            }).show();
+                }
+                return true;
+            }
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
-                if (tab.webView != view) return;
-                if (tabs.current() == tab) dismissPopupPrompt();
+                TabManager.Page started = tab.pageFor(view);
+                if (started == null || started.tag != state) return;
+                started.pauseGeneration++;
+                if (uploadOwner == view) finishPageUpload(null);
+                state.uploadDelivered = false;
+                state.scrollReady = false;
+                if (state.pendingScrollUrl != null && (!state.pendingScrollUrl.equals(url)
+                        || state.scrollGeneration >= 0)) state.pendingScrollUrl = null;
                 state.documentGeneration++;
+                if (state.pendingScrollUrl != null) state.scrollGeneration = state.documentGeneration;
+                if (prefs.effectiveIncognito(url)) started.protectSearchPage();
+                if (tab.webView != view) {
+                    state.documentIdentity = new Object();
+                    started.url = url;
+                    return;
+                }
+                if (tabs.current() == tab) {
+                    dismissPopupPrompt();
+                    permissions.destroy();
+                }
+                synchronized (viaSniffer) {
+                    state.documentIdentity = new Object();
+                    state.videoRestrictions.clear();
+                    state.privateVideoDocument = prefs.incognitoMode() || prefs.effectiveIncognito(url)
+                            || state.privateResource || tab.privateSearch();
+                    if (!isResourcePage(tab, url)) viaSniffer.onPageStarted(tab.id, System.identityHashCode(view), url);
+                    synchronized (state.networkLog) { state.networkLog.clear(); }
+                }
+                state.aiTopic = null;
+                state.aiPageText = null;
                 state.readerStatus = 0;
                 if (tabs.current() == tab && tab.webView == view) updateReaderIcon();
                 if (isResourcePage(tab, url)) {
@@ -5082,8 +5424,7 @@ public final class BrowserActivity extends Activity {
                 }
                 tab.url=url;
                 applyDocumentSettings(view, url);
-                state.sniffer.onPageStarted(view, url, favicon);
-                viaSniffer.onPageStarted(tab.id, System.identityHashCode(view), url);
+                pageStarted(tab, view, url);
                 // shouldInterceptRequest 运行在 WebView IO 线程，页 host 只能在此（UI 线程）缓存
                 if (state.adBlocker != null) state.adBlocker.setPageUrl(url);
                 // 新页面：重置拦截徽标，并注入元素隐藏虚拟 CSS（head 解析即生效，无闪烁）
@@ -5099,20 +5440,62 @@ public final class BrowserActivity extends Activity {
 
             @Override
             public void onPageFinished(WebView view, String url) {
-                if (tab.webView != view || !TextUtils.equals(tab.url, url)) return;
+                TabManager.Page finished = tab.pageFor(view);
+                if (finished == null || finished.tag != state || !TextUtils.equals(finished.url, url)) return;
+                state.scrollReady = true;
+                if (tab.webView != view) {
+                    retention.request();
+                    return;
+                }
                 if (isResourcePage(tab, url)) {
                     resourcePageLoaded(tab, url);
                     return;
                 }
-                state.sniffer.onPageFinished(view, url);
+                pageFinished(tab, view, url);
                 injectPasswordManager(view, url, state.incognito);
                 if (prefs.adBlockExpand()) expandCollapsedContent(view);
                 detectReader(tab);
                 injectUserScripts(view, url, "document-end");
+                int generation = state.documentGeneration;
+                if (tabs.current() != tab) {
+                    pausePage(view);
+                    retention.request();
+                } else restorePageScroll(tab, state, view, url);
                 mainHandler.postDelayed(() -> {
-                    if (url != null && url.equals(view.getUrl()))
+                    if (tab.webView == view && tab.tag == state && generation == state.documentGeneration
+                            && url != null && url.equals(view.getUrl()))
                         injectUserScripts(view, url, "document-idle");
                 }, 200);
+            }
+
+            @Override public void onReceivedHttpError(WebView view, WebResourceRequest request,
+                                                      android.webkit.WebResourceResponse response) {
+                if (view != tab.webView || tab.tag != state || request == null || response == null) return;
+                int status = response.getStatusCode();
+                if (status != 401 && status != 402 && status != 403 && status != 451) return;
+                String url = request.getUrl().toString();
+                if (request.isForMainFrame() && TextUtils.equals(tab.url, url)) state.videoRestrictions.restrictDocument();
+                else state.videoRestrictions.observe(url, true, null);
+            }
+
+            @Override public void doUpdateVisitedHistory(WebView view, String url, boolean reload) {
+                if (view != tab.webView || tab.tag != state || reload || state.resourceSourceId >= 0
+                        || TextUtils.equals(tab.url, url) || !TextUtils.equals(view.getUrl(), url)
+                        || !BrowserDownloadBridge.validAddress(tab.url) || !BrowserDownloadBridge.validAddress(url)) return;
+                // pushState/replaceState may change the playing item without starting a new document.
+                synchronized (viaSniffer) {
+                    state.documentIdentity = new Object();
+                    viaSniffer.clearVideoCandidates(tab.id);
+                    tab.url = url;
+                }
+                if (prefs.effectiveIncognito(url)) {
+                    tab.protectSearchPage();
+                    protectVideoDocument(tab, view, state);
+                }
+                if (tabs.current() == tab) {
+                    dismissVideoChoices();
+                    updateHandoff();
+                }
             }
 
             @Override
@@ -5151,6 +5534,10 @@ public final class BrowserActivity extends Activity {
                         && ("http".equals(request.getUrl().getScheme()) || "https".equals(request.getUrl().getScheme()))) {
                     if (tab.webView != view) return true;
                     String target = request.getUrl().toString();
+                    if (fromResourcePage && request.hasGesture() && tab.transientSession && tabs.current() == tab) {
+                        showResourceMenu(tab, target);
+                        return true;
+                    }
                     if (retainPageForNavigation(tab, target, request.isRedirect() || !request.hasGesture())) {
                         navigateToPage(tab, target, true);
                         return true;
@@ -5192,8 +5579,9 @@ public final class BrowserActivity extends Activity {
             @Override
             public android.webkit.WebResourceResponse shouldInterceptRequest(
                     WebView view, WebResourceRequest request) {
+                Object identity = state.documentIdentity;
                 if (request != null && BrowserResourcePage.url(tab.id).equals(request.getUrl().toString())) {
-                    String resourceHtml = BrowserResourcePage.render(viaSniffer.candidates(state.resourceSourceId),
+                    String resourceHtml = BrowserResourcePage.render(state.resources,
                             getString(R.string.via_menu_sniff), getString(R.string.via_sniffer_page_note),
                             getString(R.string.via_page_resource_none), prefs.nightMode(),
                             getResources().getConfiguration().getLayoutDirection() == View.LAYOUT_DIRECTION_RTL);
@@ -5201,36 +5589,40 @@ public final class BrowserActivity extends Activity {
                             new java.io.ByteArrayInputStream(resourceHtml.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
                 }
                 android.webkit.WebResourceResponse response = null;
-                android.webkit.WebResourceResponse visible = state.sniffer.shouldInterceptRequest(view, request);
-                if (visible != null) response = visible;
                 android.webkit.WebResourceResponse adResponse = state.adBlocker.shouldInterceptRequest(view, request);
                 if (adResponse != null) {
                     response = adResponse;
                     // 更新本页拦截徽标（主框架拦截不计入页内徽标也不打断体验）
                     if (!request.isForMainFrame()) {
-                        state.pageBlockedCount = state.adBlocker.sessionBlockedCount();
-                        if (tabs.current() == tab && tab.webView == view) {
-                            mainHandler.post(() -> {
-                                if (tabs.current() == tab && tab.webView == view) updateAdBadge(state.pageBlockedCount);
-                            });
-                        }
+                        int blocked = state.adBlocker.sessionBlockedCount();
+                        mainHandler.post(() -> {
+                            if (state.documentIdentity != identity || tab.webView != view || tab.tag != state) return;
+                            state.pageBlockedCount = blocked;
+                            if (tabs.current() == tab) updateAdBadge(blocked);
+                        });
                     }
                 }
 
                 if (request != null && request.getUrl() != null) {
-                    synchronized (state.networkLog) {
-                        if (state.networkLog.size() >= 120) state.networkLog.remove(0);
-                        state.networkLog.add((response != null ? "BLOCK " : "ALLOW ")
-                                + request.getMethod() + " " + request.getUrl());
+                    boolean changed;
+                    synchronized (viaSniffer) {
+                        if (state.documentIdentity != identity || state.privateVideoDocument) return response;
+                        synchronized (state.networkLog) {
+                            if (state.networkLog.size() >= 120) state.networkLog.remove(0);
+                            state.networkLog.add((response != null ? "BLOCK " : "ALLOW ")
+                                    + request.getMethod() + " " + request.getUrl());
+                        }
+                        state.videoRestrictions.observe(request.getUrl().toString(), response != null,
+                                request.getRequestHeaders());
+                        boolean before = viaSniffer.shouldShowButton(tab.id);
+                        ViaSnifferStateMachine.CaptureResult capture = viaSniffer.onRequest(
+                                tab.id, System.identityHashCode(view), request.getUrl().toString(),
+                                response != null, request.getRequestHeaders());
+                        changed = before != capture.showSnifferButton();
                     }
-                    ViaSnifferStateMachine.CaptureResult capture = viaSniffer.onRequest(
-                            tab.id,
-                            System.identityHashCode(view),
-                            request.getUrl().toString(),
-                            response != null,
-                            request.getRequestHeaders());
-                    if (capture.showSnifferButton()) mainHandler.post(() -> {
-                        if (tabs.current() == tab && tab.webView == view) updateSnifferButton();
+                    if (changed) mainHandler.post(() -> {
+                        if (state.documentIdentity == identity && tabs.current() == tab && tab.webView == view)
+                            updateSnifferButton();
                     });
                 }
                 return response;
@@ -5250,9 +5642,48 @@ public final class BrowserActivity extends Activity {
         };
         tab.webView.setWebViewClient(viaClient);
         tab.webView.setWebChromeClient(new WebChromeClient() {
+            private boolean foreground() {
+                return tabs.current() == tab && tab.webView == attached && tab.tag == state
+                        && !isFinishing() && !isDestroyed();
+            }
+
+            @Override public boolean onShowFileChooser(WebView view, android.webkit.ValueCallback<Uri[]> result,
+                                                       FileChooserParams params) {
+                if (!foreground() || uploadPickerOpen || params == null) return false;
+                uploadOwner = view;
+                uploadResult = result;
+                uploadGeneration = state.documentGeneration;
+                Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                        .setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE,
+                                params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE);
+                List<String> types = new ArrayList<>();
+                String[] accepts = params.getAcceptTypes();
+                if (accepts != null) for (String type : accepts)
+                    if (type != null && type.contains("/")) types.add(type);
+                if (!types.isEmpty()) pick.putExtra(Intent.EXTRA_MIME_TYPES, types.toArray(new String[0]));
+                try {
+                    uploadPickerOpen = true;
+                    startActivityForResult(pick, REQ_PAGE_FILE);
+                } catch (RuntimeException error) {
+                    uploadPickerOpen = false;
+                    finishPageUpload(null);
+                    GlassToast.makeText(BrowserActivity.this, "无法打开文件选择器", GlassToast.LENGTH_SHORT).show();
+                }
+                return true;
+            }
+
+            @Override public void onCloseWindow(WebView window) {
+                if (!state.popupWindow || attached != window || tab.tag != state || tabs.indexOf(tab) < 0) return;
+                boolean visible = tabs.current() == tab;
+                TabManager.Tab next = closeAndDestroyTab(tabs.indexOf(tab));
+                if (next == null) newTab("");
+                else if (visible) showTab(next);
+                updateTabBadge();
+            }
+
             @Override public void onReceivedIcon(WebView view, android.graphics.Bitmap icon) {
                 TabState iconState = getState(tab);
-                if (iconState != null && !iconState.incognito) {
+                if (view == tab.webView && iconState == state && !tab.transientSession && canPersistPage(tab)) {
                     com.example.cleanrecovery.ui.browser.BrowserFavicons.put(view.getUrl(), icon);
                 }
             }
@@ -5277,7 +5708,8 @@ public final class BrowserActivity extends Activity {
             }
 
             @Override public void onPermissionRequest(android.webkit.PermissionRequest request) {
-                permissions.request(request);
+                if (foreground()) permissions.request(request);
+                else request.deny();
             }
 
             @Override public void onPermissionRequestCanceled(android.webkit.PermissionRequest request) {
@@ -5286,17 +5718,21 @@ public final class BrowserActivity extends Activity {
 
             @Override public void onGeolocationPermissionsShowPrompt(String origin,
                     android.webkit.GeolocationPermissions.Callback callback) {
-                permissions.requestLocation(origin, callback);
+                if (foreground()) permissions.requestLocation(origin, callback);
+                else callback.invoke(origin, false, false);
             }
 
             @Override public void onGeolocationPermissionsHidePrompt() {
-                permissions.cancelLocation();
+                if (foreground()) permissions.cancelLocation();
             }
 
             @Override
             public void onProgressChanged(WebView view, int newProgress) {
+                if (newProgress == 100 && (tabs.current() != tab || tab.webView != view)) retention.request();
+                Object document = state.documentIdentity;
                 mainHandler.post(() -> {
-                    if (tabs.current() != tab || tab.webView != view) return;
+                    if (tabs.current() != tab || tab.webView != view || tab.tag != state
+                            || document != state.documentIdentity) return;
                     configureCustomTabTopAction();
                     if (newProgress < 100) {
                         progressbar.setVisibility(View.VISIBLE);
@@ -5325,18 +5761,20 @@ public final class BrowserActivity extends Activity {
             // ===== HTML5 全屏视频（影视站网页播放器全屏）=====
             @Override
             public void onShowCustomView(View view, CustomViewCallback callback) {
-                enterFullscreenVideo(view, callback);
+                if (foreground()) enterFullscreenVideo(view, callback);
+                else callback.onCustomViewHidden();
             }
 
             @Override
             public void onShowCustomView(View view, int requestedOrientation,
                                          CustomViewCallback callback) {
-                enterFullscreenVideo(view, callback);
+                if (foreground()) enterFullscreenVideo(view, callback);
+                else callback.onCustomViewHidden();
             }
 
             @Override
             public void onHideCustomView() {
-                exitFullscreenVideo();
+                if (foreground()) exitFullscreenVideo();
             }
 
             @Override
@@ -5381,6 +5819,8 @@ public final class BrowserActivity extends Activity {
                             }
                         });
         fullscreenVideoView = layer;
+        updatePageDrawer();
+        updateHandoff();
         fullscreenCallback = callback;
         savedOrientation = getRequestedOrientation();
         setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
@@ -5409,6 +5849,8 @@ public final class BrowserActivity extends Activity {
             ((ViewGroup) fullscreenVideoView).getChildAt(0).setKeepScreenOn(false);
         }
         fullscreenVideoView = null;
+        updatePageDrawer();
+        updateHandoff();
         if (fullscreenBrightness >= 0) {
             WindowManager.LayoutParams params = getWindow().getAttributes();
             params.screenBrightness = -1f;
@@ -5647,8 +6089,9 @@ public final class BrowserActivity extends Activity {
 
     /** 弹窗（target=_blank / window.open）→ 新建应用内标签承接，后续导航过同一套拦截链。 */
     private void openPopupTab(Message resultMsg) {
-        TabManager.Tab tab = newTab(null);
+        TabManager.Tab tab = openDerivedTab(tabs.current(), null, true);
         if (tab == null) return;
+        getState(tab).popupWindow = true;
         WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
         transport.setWebView(tab.webView);
         resultMsg.sendToTarget();
@@ -5669,12 +6112,23 @@ public final class BrowserActivity extends Activity {
         adBadge.setVisibility(View.GONE);
     }
 
+    /** Both editors are shared by all tabs. Never reuse an unsubmitted query across a privacy boundary. */
+    private void clearTabDraft() {
+        if (homeSearch.hasFocus() || addressBarEditing) endSearchInput();
+        homeSearch.getText().clear();
+        if (isHomeVisible()) urlInput.getText().clear();
+    }
+
     /** 切换显示的标签 WebView。 */
     private void showTab(TabManager.Tab tab) {
+        if (!tabs.select(tab)) return;
+        dismissVideoChoices();
+        if (suggestPopup != null) suggestPopup.dismiss();
         dismissPopupPrompt();
         if (com.example.cleanrecovery.ui.browser.BrowserInternalUrls.isHome(tab.url)) tab.url = "";
         View displayed = webContainer.getChildCount() == 0 ? null : webContainer.getChildAt(0);
         if (displayed instanceof WebView && displayed != tab.webView) {
+            clearTabDraft();
             TabManager.Tab previous = tabForPage((WebView) displayed);
             if (previous != null) {
                 pausePage(previous.webView);
@@ -5682,11 +6136,19 @@ public final class BrowserActivity extends Activity {
             }
         }
         restoreRetainedPage(tab);
-        applyDocumentSettings(tab.webView, tab.webView.getUrl());
+        TabManager.Page selectedPage = tab.pageFor(tab.webView);
+        selectedPage.pauseGeneration++;
+        retention.request();
+        selectedPage.lastActiveMs = android.os.SystemClock.elapsedRealtime();
+        applyDocumentSettings(tab.webView, TextUtils.isEmpty(tab.webView.getUrl()) ? tab.url : tab.webView.getUrl());
         tab.webView.onResume();
+        tab.webView.evaluateJavascript("document.querySelectorAll('[via-data-playing]').forEach(function(e){e.removeAttribute('via-data-playing');e.play()})", null);
+        progressbar.setVisibility(!TextUtils.isEmpty(tab.url) && tab.webView.getProgress() < 100 ? View.VISIBLE : View.GONE);
         viaSniffer.activatePage(tab.id, System.identityHashCode(tab.webView));
         webContainer.removeAllViews();
         webContainer.addView(tab.webView);
+        if (tab.webView.getProgress() == 100)
+            restorePageScroll(tab, getState(tab), tab.webView, tab.webView.getUrl());
         // 重新挂载主页容器与夜间蒙层（removeAllViews 会移除它们）
         webContainer.addView(homeScroll);
         if (nightMask != null && nightMask.getParent() == null) {
@@ -5703,13 +6165,12 @@ public final class BrowserActivity extends Activity {
         FrameLayout.LayoutParams sniffLayout = new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.END | Gravity.BOTTOM);
         sniffLayout.setMargins(dp(12), dp(12), dp(12), dp(12));
         webContainer.addView(snifferButton, sniffLayout);
-        TabState st = getState(tab);
         urlInput.setText(tab.url != null ? tab.url : "");
         updateNavButtons(tab);
         boolean atHome = tab.url == null || tab.url.isEmpty();
         homeScroll.setVisibility(atHome ? View.VISIBLE : View.GONE);
         if (atHome) renderHomeGrid();
-        applyHomeCustomization();
+        TabState st = getState(tab);
         // 切换标签：为已加载页面补元素隐藏 CSS 与拦截徽标
         if (!atHome && !isResourcePage(tab, tab.url) && st != null && st.adBlocker != null) {
             applyAdBlockCss(tab.webView, tab.url);
@@ -5733,11 +6194,11 @@ public final class BrowserActivity extends Activity {
     }
 
     private void updateToolbarTabs() {
-        if (toolbarLayout == null || !prefs.tabBarEnabled()) return;
+        if (toolbarLayout == null || isHomeVisible() || !prefs.tabBarEnabled()) return;
         List<String> titles = new ArrayList<>();
         List<Bitmap> icons = new ArrayList<>();
         for (TabManager.Tab tab : tabs.all()) titles.add(TextUtils.isEmpty(tab.title) ? "主页" : tab.title);
-        for (TabManager.Tab tab : tabs.all()) icons.add(tab.webView.getFavicon());
+        for (TabManager.Tab tab : tabs.all()) icons.add(tab.webView == null ? null : tab.webView.getFavicon());
         toolbarLayout.updateTabs(titles, icons, tabs.currentIndex(), index -> {
             tabs.select(index);
             showTab(tabs.current());
@@ -5769,9 +6230,34 @@ public final class BrowserActivity extends Activity {
             }
 
             @Override
+            public void queryDatabase(String query, List<AddressSuggestPopup.Row> out) {
+                int flags = prefs.searchSuggestions();
+                if ((flags & 1) != 0) for (BrowserDatabaseHelper.Entry entry :
+                        dbHelper.suggestions(BrowserDatabaseHelper.TABLE_QUICKLINKS, query))
+                    out.add(urlSuggestion(entry.title, entry.url));
+                if ((flags & 2) != 0) for (BrowserDatabaseHelper.Entry entry :
+                        dbHelper.suggestions(BrowserDatabaseHelper.TABLE_BOOKMARKS, query))
+                    out.add(urlSuggestion(entry.title, entry.url));
+                if ((flags & 8) != 0) for (BrowserDatabaseHelper.Entry entry :
+                        dbHelper.suggestions(BrowserDatabaseHelper.TABLE_HISTORY, query)) {
+                    if (!prefs.effectiveIncognito(entry.url)) out.add(new AddressSuggestPopup.Row(
+                            AddressSuggestPopup.KIND_HISTORY,
+                            TextUtils.isEmpty(entry.title) ? entry.url : entry.title, entry.url));
+                }
+            }
+
+            @Override
             public String engineEndpoint(String query) {
-                return (prefs.searchSuggestions() & 16) != 0
-                        ? AddressSuggestPopup.defaultEndpoint(prefs.searchEngine(), query) : null;
+                TabManager.Tab tab = tabs.current();
+                if ((prefs.searchSuggestions() & 16) == 0 || prefs.incognitoMode()
+                        || tab == null || tab.transientSession || !canPersistPage(tab)) return null;
+                int engine = prefs.searchEngine();
+                String endpoint = AddressSuggestPopup.defaultEndpoint(engine, query);
+                if (endpoint == null || prefs.effectiveIncognito(endpoint)) return null;
+                String prefix = SearchEngines.prefix(prefs, engine);
+                if (prefs.effectiveIncognito(prefix)) return null;
+                String target = ViaAddressResolver.resolve(query, prefix, false).getOutput();
+                return prefs.effectiveIncognito(target) ? null : endpoint;
             }
 
             @Override
@@ -5810,27 +6296,6 @@ public final class BrowserActivity extends Activity {
             return;
         }
         String needle = q.toLowerCase(java.util.Locale.ROOT);
-        // 收藏（主页快捷链接）
-        if ((flags & 1) != 0) {
-            int n = 0;
-            for (BrowserDatabaseHelper.Entry e : dbHelper.listQuickLinks()) {
-                if (n >= 3) break;
-                if (e == null || !matchesSuggestion(e.title, e.url, needle)) continue;
-                out.add(urlSuggestion(e.title, e.url));
-                n++;
-            }
-        }
-        // 书签
-        if ((flags & 2) != 0) {
-            int n = 0;
-            for (BrowserDatabaseHelper.Entry e : dbHelper.listBookmarks()) {
-                if (n >= 5) break;
-                if (matchesSuggestion(e.title, e.url, needle)) {
-                    out.add(urlSuggestion(e.title, e.url));
-                    n++;
-                }
-            }
-        }
         // 打开的标签页（跳过当前标签）
         if ((flags & 4) != 0) {
             TabManager.Tab cur = tabs.current();
@@ -5838,24 +6303,12 @@ public final class BrowserActivity extends Activity {
             for (TabManager.Tab t : tabs.all()) {
                 if (n >= 3) break;
                 if (t == cur || t.url == null || t.url.isEmpty()) continue;
+                if (t.transientSession || !canPersistPage(t)) continue;
                 if (matchesSuggestion(t.title, t.url, needle)) {
                     out.add(new AddressSuggestPopup.Row(
                             AddressSuggestPopup.KIND_TAB,
                             t.title == null || t.title.trim().isEmpty() ? t.url : t.title,
-                            t.url));
-                    n++;
-                }
-            }
-        }
-        // 历史（按 URL 去重，最近优先）
-        if ((flags & 8) != 0) {
-            java.util.HashSet<String> seen = new java.util.HashSet<>();
-            int n = 0;
-            for (BrowserDatabaseHelper.Entry e : dbHelper.listHistory()) {
-                if (n >= 6) break;
-                if (e.url == null || !seen.add(e.url)) continue;
-                if (matchesSuggestion(e.title, e.url, needle)) {
-                    out.add(new AddressSuggestPopup.Row(AddressSuggestPopup.KIND_HISTORY, TextUtils.isEmpty(e.title) ? e.url : e.title, e.url));
+                            t.url, t.id));
                     n++;
                 }
             }
@@ -5885,6 +6338,35 @@ public final class BrowserActivity extends Activity {
                 noTitle ? url : title, url);
     }
 
+    /** Decide before navigation: the destination may replace the originating tab's settings. */
+    private boolean isPrivateSearch(String destination) {
+        TabManager.Tab tab = tabs.current();
+        return prefs.incognitoMode() || prefs.effectiveIncognito(destination)
+                || (tab != null && !canPersistPage(tab));
+    }
+
+    private void markSearchPrivacy(boolean privateSearch) {
+        TabManager.Tab tab = tabs.current();
+        if (privateSearch && tab != null) {
+            tab.protectSearchPage();
+            if (suggestPopup != null) suggestPopup.dismiss();
+        }
+    }
+
+    /** Evaluate the source document and the final address before every persistence path. */
+    private boolean canPersistPage(TabManager.Tab tab) {
+        TabState state = getState(tab);
+        if (tab.webView == null && state == null) {
+            return tab.pageIndex() >= 0 && !tab.privateSearch() && !prefs.effectiveIncognito(tab.url)
+                    && isSessionAddress(tab.url);
+        }
+        if (state == null || state.incognito || state.privateResource || state.resourceSourceId >= 0 || tab.privateSearch()
+                || prefs.effectiveIncognito(tab.url)) return false;
+        if (tab.webView == null) return false;
+        String live = tab.webView.getUrl();
+        return TextUtils.isEmpty(live) || !prefs.effectiveIncognito(live);
+    }
+
     /** 建议行点击分发。 */
     private void onSuggestionPicked(AddressSuggestPopup.Row row) {
         switch (row.kind) {
@@ -5893,14 +6375,10 @@ public final class BrowserActivity extends Activity {
                 urlInput.setSelection(row.title.length());
                 break;
             case AddressSuggestPopup.KIND_TAB:
-                for (int i = 0; i < tabs.all().size(); i++) {
-                    TabManager.Tab t = tabs.all().get(i);
-                    if (row.subtitle != null && row.subtitle.equals(t.url)) {
-                        tabs.select(i);
-                        showTab(tabs.current());
-                        updateTabBadge();
-                        break;
-                    }
+                TabManager.Tab picked = tabs.find(row.tabId);
+                if (picked != null && canPersistPage(picked) && row.subtitle.equals(picked.url)) {
+                    showTab(picked);
+                    updateTabBadge();
                 }
                 break;
             case AddressSuggestPopup.KIND_HISTORY:
@@ -5910,13 +6388,20 @@ public final class BrowserActivity extends Activity {
             case AddressSuggestPopup.KIND_SEARCH:
             case AddressSuggestPopup.KIND_SUGGEST:
             default:
-                prefs.rememberSearch(row.title);
                 ViaAddressResolver.Resolution resolution = ViaAddressResolver.resolve(
                         row.title,
                         SearchEngines.prefix(prefs, prefs.searchEngine()),
                         false);
                 if (resolution.getOutput() != null && !resolution.getOutput().isEmpty()) {
+                    boolean protect = isPrivateSearch(resolution.getOutput());
+                    if (!protect && (tabs.current() == null || !tabs.current().transientSession)) prefs.rememberSearch(row.title);
                     loadUrlInCurrent(resolution.getOutput());
+                    markSearchPrivacy(protect);
+                    if (resolution.getKind() == ViaAddressResolver.Kind.SEARCH) {
+                        bindSearch(resolution.getOutput(), new SearchEngines.SearchResult(
+                                prefs.searchEngine(), resolution.getInput()));
+                        updateSearchToolbar(resolution.getOutput());
+                    }
                 }
                 break;
         }
@@ -5946,12 +6431,10 @@ public final class BrowserActivity extends Activity {
         }
         endSearchInput();
         String url = resolution.getOutput();
-        showSearchEngineSwitcher = resolution.getKind() == ViaAddressResolver.Kind.SEARCH;
-        lastSearchQuery = showSearchEngineSwitcher ? resolution.getInput() : "";
-        if (showSearchEngineSwitcher) {
-            activeSearchEngine = prefs.searchEngine();
-            prefs.rememberSearch(lastSearchQuery);
-        }
+        boolean search = resolution.getKind() == ViaAddressResolver.Kind.SEARCH;
+        boolean protect = search && isPrivateSearch(url);
+        if (search && !protect && (tabs.current() == null || !tabs.current().transientSession))
+            prefs.rememberSearch(resolution.getInput());
         TabManager.Tab cur = tabs.current();
         if (cur == null) {
             newTab(url);
@@ -5960,28 +6443,25 @@ public final class BrowserActivity extends Activity {
             addressBarEditing = false;
             cur.webView.stopLoading();
             urlInput.setText(url);
-            cur.url = url;
             hideHome();
+            if (cur.privateSearch() || protect) {
+                navigateToPage(cur, url, false);
+            } else {
+                cur.url = url;
+                cur.webView.loadUrl(url);
+            }
             applyToolbarMode();
-            cur.webView.loadUrl(url);
         }
+        markSearchPrivacy(protect);
+        bindSearch(url, search ? new SearchEngines.SearchResult(prefs.searchEngine(), resolution.getInput()) : null);
+        updateSearchToolbar(url);
     }
 
     /** 添加媒体项到当前标签列表。 */
-    private File getDownloadDir() {
-        File externalRoot = Environment.getExternalStorageDirectory();
-        File dir;
-        if (externalRoot != null && "mounted".equals(Environment.getExternalStorageState())) {
-            dir = new File(new File(externalRoot, "DataRecovery"), "Downloads");
-        } else {
-            File base = getExternalFilesDir(null);
-            if (base == null) base = getFilesDir();
-            dir = new File(base, "DataRecovery/Downloads");
-        }
-        if (!dir.exists() && !dir.mkdirs()) {
-            Log.w(TAG, "download dir mkdirs failed: " + dir.getAbsolutePath());
-        }
-        return dir;
+    private File getDownloadDir() throws java.io.IOException {
+        File selected = prefs.downloadDirFile();
+        if (selected == null) throw new java.io.IOException("下载目录不可写");
+        return selected;
     }
 
     @Override
@@ -5990,9 +6470,39 @@ public final class BrowserActivity extends Activity {
         state.putString("ai_export_topic", pendingAiExport);
     }
 
+    private void finishPageUpload(Uri[] result) {
+        android.webkit.ValueCallback<Uri[]> callback = uploadResult;
+        WebView owner = uploadOwner;
+        uploadResult = null;
+        uploadOwner = null;
+        if (callback == null) return;
+        TabState document = null;
+        for (TabManager.Tab tab : tabs.all()) {
+            TabManager.Page page = tab.pageFor(owner);
+            if (page != null && page.tag instanceof TabState) {
+                document = (TabState) page.tag;
+                break;
+            }
+        }
+        if (document == null || document.documentGeneration != uploadGeneration) result = null;
+        if (result != null) for (Uri uri : result) {
+            if (uri == null || !"content".equals(uri.getScheme())) { result = null; break; }
+        }
+        // A script can clear the input while still sending the file. Pin this document until navigation.
+        if (document != null && result != null && result.length > 0) document.uploadDelivered = true;
+        callback.onReceiveValue(result);
+        retention.request();
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_PAGE_FILE) {
+            uploadPickerOpen = false;
+            finishPageUpload(resultCode == RESULT_OK && data != null
+                    ? WebChromeClient.FileChooserParams.parseResult(resultCode, data) : null);
+            return;
+        }
         if (requestCode == REQ_AI_EXPORT) {
             String topicId = pendingAiExport;
             pendingAiExport = null;
@@ -6059,7 +6569,7 @@ public final class BrowserActivity extends Activity {
                     TabManager.Tab first = null;
                     for (String url : urls) {
                         if (TextUtils.isEmpty(url)) continue;
-                        TabManager.Tab tab = newTab(url);
+                        TabManager.Tab tab = deferTab(url, "");
                         if (first == null) first = tab;
                     }
                     if (first != null) showTab(first);
@@ -6075,21 +6585,23 @@ public final class BrowserActivity extends Activity {
                     || BrowserLibraryBaseActivity.ACTION_FOLDER_NEWTAB.equals(libraryAction)) {
                 String folder = data.getStringExtra("folder");
                 boolean switchFirst = BrowserLibraryBaseActivity.ACTION_FOLDER_NEWTAB.equals(libraryAction);
-                int opened = 0;
-                for (BrowserDatabaseHelper.Entry e : dbHelper.listBookmarks()) {
-                    if (!dbHelper.isFolderWithin(e.folder, folder)) continue;
-                    TabManager.Tab t = newTab(e.url);
-                    if (switchFirst && opened == 0) showTab(t);
-                    opened++;
-                }
-                if (opened > 0) {
-                    updateTabBadge();
-                    if (!switchFirst) {
-                        GlassToast.makeText(this, R.string.via_opened_bg, GlassToast.LENGTH_SHORT).show();
-                    }
-                } else {
-                    showHome();
-                }
+                TabManager.Tab origin = tabs.current();
+                executor.execute(() -> {
+                    List<BrowserDatabaseHelper.Entry> entries = dbHelper.bookmarksInFolderTree(folder);
+                    mainHandler.post(() -> {
+                        if (isFinishing() || isDestroyed() || tabs.indexOf(origin) < 0) return;
+                        TabManager.Tab first = null;
+                        for (BrowserDatabaseHelper.Entry entry : entries) {
+                            if (TextUtils.isEmpty(entry.url)) continue;
+                            TabManager.Tab tab = deferTab(entry.url, entry.title);
+                            if (first == null) first = tab;
+                        }
+                        if (first == null) return;
+                        if (switchFirst && tabs.current() == origin) showTab(first);
+                        else GlassToast.makeText(this, R.string.via_opened_bg, GlassToast.LENGTH_SHORT).show();
+                        updateTabBadge();
+                    });
+                });
                 return;
             }
             String url = data.getStringExtra("url");
@@ -6101,19 +6613,16 @@ public final class BrowserActivity extends Activity {
                 boolean openBg = data.getBooleanExtra("open_bg", false);
                 boolean openNewTab = data.getBooleanExtra("open_newtab", false);
                 if (openBg || openNewTab) {
-                    TabManager.Tab t = newTab(url);
-                    if (openNewTab) showTab(t);
-                    else {
-                        updateTabBadge();
+                    newTab(url, !openBg);
+                    if (openBg) {
                         GlassToast.makeText(this, R.string.via_opened_bg, GlassToast.LENGTH_SHORT).show();
                     }
                 } else {
                     TabManager.Tab cur = tabs.current();
                     if (cur == null) newTab(url);
                     else {
-                        cur.url = url;
                         hideHome();
-                        cur.webView.loadUrl(url);
+                        navigateToPage(cur, url, false);
                     }
                 }
             }
@@ -6121,16 +6630,20 @@ public final class BrowserActivity extends Activity {
     }
 
     private void applyReturnedSettings(Intent data) {
+        if (suggestPopup != null) suggestPopup.dismiss();
+        if (prefs.incognitoMode()) protectRetainedVideos();
             if (data != null
                     && data.getBooleanExtra(BrowserSettingsActivity.EXTRA_OPEN_CUSTOMIZER, false)) {
                 BrowserBottomMenu.showCustomizer(this, prefs, buildMenuEntries());
             }
             for (TabManager.Tab tab : tabs.all()) {
+                if (tab.webView == null) continue;
                 applySettings(tab.webView);
                 if (getState(tab).readerStatus == 3) reader().run(tab.webView, "appearance", prefs, null);
             }
             WebView.setWebContentsDebuggingEnabled(prefs.webDebug());
-            applyHomeCustomization();
+            buildHomeActions();
+            if (isHomeVisible()) renderHomeGrid();
             customTabMode = isCustomTabIntent(getIntent()) && !prefs.disableCustomTabs();
             configureCustomTabUi();
         applyToolbarMode();
@@ -6166,7 +6679,10 @@ public final class BrowserActivity extends Activity {
                     showTab(tabs.current());
                 }
                 break;
-            case 12: if (page != null && canNavigateHistory(page, -1)) navigateHistory(page, -1); break;
+            case 12:
+                if (isHomeVisible() && restoreCoveredPage(current)) break;
+                if (page != null && canNavigateHistory(page, -1)) navigateHistory(page, -1);
+                break;
             case 13: if (page != null && canNavigateHistory(page, 1)) navigateHistory(page, 1); break;
             case 14: showFindInPageDialog(); break;
             case 15: translatePageInPlace(); break;
@@ -6181,7 +6697,13 @@ public final class BrowserActivity extends Activity {
             case 24: readPageAloud(); break;
             case 25: enterReaderMode(); break;
             case 26: startActivityForResult(new Intent(this, BrowserSettingsActivity.class), REQ_SETTINGS); break;
-            case 27: if (current != null) newTab(current.url); break;
+            case 27:
+                if (current != null) {
+                    if (isResourcePage(current, current.url)) {
+                        GlassToast.makeText(this, "资源列表不能复制，请打开所选资源", GlassToast.LENGTH_SHORT).show();
+                    } else openDerivedTab(current, current.url, true);
+                }
+                break;
             case 28: openDownloadActivity(); break;
             case 29: openPageAi(); break;
         }
@@ -6261,7 +6783,8 @@ public final class BrowserActivity extends Activity {
             closeResourcePage(cur);
             return;
         }
-        if (!atHome && cur != null && cur.canGoBack()) {
+        if (atHome && restoreCoveredPage(cur)) return;
+        if (cur != null && cur.canGoBack()) {
             navigateHistory(cur.webView, -1);
             return;
         }
@@ -6303,16 +6826,24 @@ public final class BrowserActivity extends Activity {
         row.addView(stop);
         play.setOnClickListener(v -> {
             if (textToSpeech == null) return;
-            if (textToSpeech.isSpeaking()) {
+            if (speaking) {
+                speechEpoch++;
+                speaking = false;
                 textToSpeech.stop();
                 play.setText("▶");
             } else {
                 play.setText("⏸");
+                speakNext();
             }
         });
-        stop.setOnClickListener(v -> {
+        stop.setOnClickListener(v -> bar.dismiss());
+        bar.setOnDismissListener(dialog -> {
+            if (readAloudBar != bar) return;
+            readAloudBar = null;
+            speechEpoch++;
+            speaking = false;
+            narration = "";
             if (textToSpeech != null) textToSpeech.stop();
-            bar.dismiss();
         });
         bar.setContentView(row);
         android.view.Window w = bar.getWindow();
@@ -6327,7 +6858,24 @@ public final class BrowserActivity extends Activity {
         readAloudBar = bar;
     }
 
+    private static boolean isSessionAddress(String url) {
+        return url != null && (url.isEmpty() || url.startsWith("https://")
+                || url.startsWith("http://") || "about:blank".equals(url));
+    }
+
+    private TabManager.Tab deferTab(String url, String title) {
+        TabManager.Tab tab = tabs.newTab(null, false);
+        tab.url = url;
+        tab.title = title;
+        if (prefs.effectiveIncognito(url)) tab.protectSearchPage();
+        return tab;
+    }
+
     private boolean restoreSession(String json) {
+        return restoreSession(json, true);
+    }
+
+    private boolean restoreSession(String json, boolean activate) {
         if (json == null || json.isEmpty()) return false;
         try {
             org.json.JSONArray entries = new org.json.JSONArray(json);
@@ -6335,22 +6883,18 @@ public final class BrowserActivity extends Activity {
             for (int i = 0; i < entries.length(); i++) {
                 org.json.JSONObject entry = entries.getJSONObject(i);
                 String url = entry.optString("u", "");
-                if (!(url.isEmpty() || url.startsWith("https://") || url.startsWith("http://") || "about:blank".equals(url))) continue;
+                if (!isSessionAddress(url)) continue;
                 valid.add(new String[]{url, entry.optString("t", "")});
             }
             if (valid.isEmpty()) return false;
             int firstIndex = tabs.size();
-            int restored = 0;
-            for (String[] entry : valid) {
-                TabManager.Tab tab = newTab(entry[0], restored == 0);
-                tab.title = entry[1];
-                restored++;
+            for (String[] entry : valid) deferTab(entry[0], entry[1]);
+            if (activate) {
+                int requested = Math.max(0, Math.min(valid.size() - 1, prefs.sessionSelectedTab()));
+                showTab(tabs.all().get(firstIndex + requested));
+                updateTabBadge();
             }
-            if (restored > 0) {
-                tabs.select(firstIndex + Math.max(0, Math.min(restored - 1, prefs.sessionSelectedTab())));
-                showTab(tabs.current());
-            }
-            return restored > 0;
+            return true;
         } catch (org.json.JSONException e) {
             Log.w(TAG, "Cannot restore browser session", e);
             return false;
@@ -6359,14 +6903,16 @@ public final class BrowserActivity extends Activity {
 
     @Override
     protected void onStop() {
+        dismissVideoChoices();
+        if (suggestPopup != null) suggestPopup.dismiss();
+        retention.setVisible(false);
         super.onStop();
         if (restorePromptPending) return;
         org.json.JSONArray entries = new org.json.JSONArray();
         int selected = 0;
         if (prefs.restoreTabs() != 0) {
             for (TabManager.Tab tab : tabs.all()) {
-                TabState state = getState(tab);
-                if (state != null && (state.incognito || state.resourceSourceId >= 0)) continue;
+                if (tab.transientSession || !canPersistPage(tab)) continue;
                 if (tabs.current() == tab) selected = entries.length();
                 org.json.JSONObject entry = new org.json.JSONObject();
                 try {
@@ -6386,11 +6932,15 @@ public final class BrowserActivity extends Activity {
     protected void onDestroy() {
         dismissPopupPrompt();
         if (aiChatDialog != null) aiChatDialog.dismiss();
+        retention.close();
         super.onDestroy();
+        BrowserDataCleaner.unregisterHistory(historyOwner);
+        finishPageUpload(null);
         if (permissions != null) permissions.destroy();
         if (isFinishing() && !prefs.exitClearFlags().isEmpty()) clearData(prefs.exitClearFlags(), () -> { });
         if (suggestPopup != null) suggestPopup.destroy();
-        if (downloadManager != null) downloadManager.cancel();
+        speechEpoch++;
+        if (readAloudBar != null) readAloudBar.dismiss();
         if (textToSpeech != null) {
             textToSpeech.stop();
             textToSpeech.shutdown();

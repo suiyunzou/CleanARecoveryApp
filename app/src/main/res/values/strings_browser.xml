@@ -33,7 +33,6 @@
     <string name="via_web_back">网页后退</string>
     <string name="via_web_forward">网页前进</string>
     <string name="via_menu_settings">设置</string>
-    <string name="via_menu_proxy">代理</string>
     <string name="via_menu_exit">退出</string>
     <string name="via_menu_tabs">标签</string>
     <string name="via_menu_screenshot">截图</string>
@@ -155,8 +154,6 @@
     <string name="via_toolbar_bottom">底部</string>
     <string name="via_toolbar_sandwich">三明治</string>
     <string name="via_toolbar_two_row">双行</string>
-    <string name="via_proxy_on_short">代理已开</string>
-    <string name="via_proxy_off_short">代理未开</string>
     <string name="via_home_title">主页</string>
     <string name="via_home_add">添加快捷链接</string>
     <string name="via_home_add_title">标题</string>
@@ -168,7 +165,6 @@
     <string name="via_ua_switched">UA 已切换为 %1$s</string>
     <string name="via_night_on">夜间模式：开</string>
     <string name="via_night_off">夜间模式：关</string>
-    <string name="via_settings_proxy_entry">代理设置</string>
     <string name="via_tab_count_format">%1$d</string>
     <string name="via_tabs_title">标签管理</string>
     <string name="via_tabs_new">新建标签</string>
@@ -200,10 +196,8 @@
     <string name="via_settings_images">显示图片</string>
     <string name="via_settings_home">首页</string>
     <string name="via_settings_home_hint">自定义首页网址</string>
-    <string name="via_settings_proxy">代理</string>
     <string name="via_settings_saved">设置已保存</string>
     <string name="via_settings_cat_general">通用</string>
-    <string name="via_settings_cat_customize">定制</string>
     <string name="via_settings_cat_privacy">隐私</string>
     <string name="via_settings_cat_advanced">高级</string>
     <string name="via_settings_cat_scripts">脚本</string>
@@ -258,7 +252,6 @@
     <string name="via_settings_disable_safe_browsing_desc">安全浏览允许 WebView 通过验证链接来防止恶意软件和网络钓鱼攻击</string>
     <string name="via_settings_ignore_ssl">忽略 SSL 证书警告</string>
     <string name="via_settings_ignore_ssl_desc">请小心，忽略 SSL 证书警告可能会使网站的连接不安全</string>
-    <string name="via_settings_proxy_desc">本应用扩展：订阅节点与本地代理</string>
     <string name="via_settings_scripts_empty">暂无脚本</string>
     <string name="via_settings_about_name">枢浏览器</string>
     <string name="via_settings_check_update">检查更新</string>
@@ -310,34 +303,7 @@
     <string name="via_settings_clear_cookies">Cookies (登录状态)</string>
     <string name="via_settings_clear_app_cache">应用缓存</string>
     <string name="via_settings_clear_done">已清除所选数据</string>
-    <string name="via_settings_customize_logo">Logo</string>
-    <string name="via_settings_customize_search">搜索框</string>
-    <string name="via_settings_customize_bg">背景</string>
-    <string name="via_settings_customize_fav">收藏</string>
 
-    <!-- 代理模块 -->
-    <string name="proxy_title">Mihomo 代理</string>
-    <string name="proxy_subscription_hint">订阅链接（Clash YAML 或 Base64 多协议列表）</string>
-    <string name="proxy_fetch">拉取订阅</string>
-    <string name="proxy_fetching">正在拉取订阅…</string>
-    <string name="proxy_fetch_failed">拉取失败：%1$s</string>
-    <string name="proxy_fetch_ok">已解析 %1$d 个节点</string>
-    <string name="proxy_nodes">节点列表</string>
-    <string name="proxy_empty">暂无节点，请先拉取订阅</string>
-    <string name="proxy_start">启动代理</string>
-    <string name="proxy_stop">停止代理</string>
-    <string name="proxy_status_off">代理未运行</string>
-    <string name="proxy_status_running">代理运行中 · %1$s · 端口 %2$d</string>
-    <string name="proxy_started">代理已启动（端口 %1$d）</string>
-    <string name="proxy_stopped">代理已停止</string>
-    <string name="proxy_start_failed">代理启动失败：%1$s</string>
-    <string name="proxy_verify_ip">验证出口 IP</string>
-    <string name="proxy_verifying">正在通过代理请求 ip.sb…</string>
-    <string name="proxy_verify_ok">出口 IP：%1$s</string>
-    <string name="proxy_verify_failed">验证失败：%1$s</string>
-    <string name="proxy_channel">SS 本地代理</string>
-    <string name="proxy_channel_desc">本地 Shadowsocks 代理服务运行状态</string>
-    <string name="proxy_notif_text">节点：%1$s · 端口 %2$d</string>
     <string name="via_site_settings_title_format">%1$s 的网站设定</string>
     <string name="via_site_cookies">Cookies (登录状态)</string>
     <string name="via_site_enabled">允许</string>
@@ -377,7 +343,6 @@
     <string name="via_page_resource_none">这个页面没有资源。</string>
     <string name="via_page_resource_note">注：音乐或视频在播放时更容易被获取。资源嗅探不支持部分网站。</string>
     <string name="via_network_log_none">这个页面没有网络日志。</string>
-    <string name="via_proxy_locked">代理入口不可移除</string>
     <string name="via_add_to_home_fav">添加到主页收藏</string>
     <string name="via_search_engine">搜索引擎</string>
     <!-- 书签库：树形文件夹 + 长按菜单（对齐真 Via 7.2.1 基准 73-78） -->

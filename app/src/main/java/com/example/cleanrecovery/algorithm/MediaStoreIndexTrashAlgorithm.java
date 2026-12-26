@@ -37,7 +37,8 @@ public final class MediaStoreIndexTrashAlgorithm implements RecoveryAlgorithm {
     @Override
     public void scan(AlgorithmContext context, AlgorithmCallback callback) {
         MediaStoreExperimentScanner scanner = new MediaStoreExperimentScanner(context.context);
-        scanner.scan(new MediaStoreExperimentScanner.Callback() {
+        scanner.stream(context.type, new MediaStoreExperimentScanner.Callback() {
+            private int processed;
             @Override
             public boolean isCancelled() {
                 return callback.isCancelled();
@@ -45,12 +46,13 @@ public final class MediaStoreIndexTrashAlgorithm implements RecoveryAlgorithm {
 
             @Override
             public void onCandidate(RecoveryCandidate candidate) {
+                callback.onProgress(++processed, "");
                 callback.onCandidate(candidate);
             }
 
             @Override
             public void onProgress(String message) {
-                // Cursor progress is surfaced via candidate count.
+                // Row-level updates include small collections and are throttled by the coordinator.
             }
         });
     }

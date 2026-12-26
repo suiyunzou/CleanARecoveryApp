@@ -73,15 +73,13 @@ public final class BrowserPermissionController {
         if (resources.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE)) androidPermissions.add(Manifest.permission.CAMERA);
         if (resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)) {
             androidPermissions.add(Manifest.permission.RECORD_AUDIO);
-            androidPermissions.add(Manifest.permission.MODIFY_AUDIO_SETTINGS);
         }
         requireAndroid(androidPermissions.toArray(new String[0]), () -> {
             if (webRequest != request) return;
             if (resources.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE) && !granted(Manifest.permission.CAMERA))
                 resources.remove(PermissionRequest.RESOURCE_VIDEO_CAPTURE);
-            // Via filters its WebView grant set this way; Android still enforces RECORD_AUDIO during capture.
             if (resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
-                    && !granted(Manifest.permission.RECORD_AUDIO) && !granted(Manifest.permission.MODIFY_AUDIO_SETTINGS))
+                    && !granted(Manifest.permission.RECORD_AUDIO))
                 resources.remove(PermissionRequest.RESOURCE_AUDIO_CAPTURE);
             webRequest = null;
             if (resources.isEmpty()) request.deny();
@@ -101,23 +99,24 @@ public final class BrowserPermissionController {
         java.util.function.BiConsumer<Boolean, Boolean> answer = (allow, remember) -> {
             if (locationRequest != callback) return;
             boolean retain = Boolean.TRUE.equals(remember);
-            finishLocation(callback, allow, retain);
-            if (retain) remember("location", site.trim().toLowerCase(Locale.ROOT), allow);
-            if (allow) requestAndroidLocation(site);
+            if (!allow) {
+                if (retain) remember("location", site.trim().toLowerCase(Locale.ROOT), false);
+                finishLocation(callback, false, retain);
+                return;
+            }
+            requireAndroid(new String[]{Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION}, () -> {
+                if (locationRequest != callback) return;
+                boolean granted = granted(Manifest.permission.ACCESS_FINE_LOCATION)
+                        || granted(Manifest.permission.ACCESS_COARSE_LOCATION);
+                if (retain && granted) remember("location", site, true);
+                // Recheck the Android grant each time, even for a saved site decision.
+                finishLocation(callback, granted, false);
+                if (granted) GlassToast.makeText(activity, site + " 正在使用你的位置信息", GlassToast.LENGTH_SHORT).show();
+            });
         };
         if ("ask".equals(mode)) confirm("允许网站访问地理位置", site + " 想要使用你的位置信息。", answer);
-        else {
-            finishLocation(callback, true, true);
-            requestAndroidLocation(site);
-        }
-    }
-
-    private void requestAndroidLocation(String site) {
-        requireAndroid(new String[]{Manifest.permission.ACCESS_FINE_LOCATION,
-                Manifest.permission.ACCESS_COARSE_LOCATION}, () -> {
-            if (granted(Manifest.permission.ACCESS_FINE_LOCATION) || granted(Manifest.permission.ACCESS_COARSE_LOCATION))
-                GlassToast.makeText(activity, site + " 正在使用你的位置信息", GlassToast.LENGTH_SHORT).show();
-        });
+        else answer.accept(true, false);
     }
 
     private void remember(String key, String site, boolean allow) {

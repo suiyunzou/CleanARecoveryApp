@@ -9,11 +9,9 @@ import android.provider.Settings;
 import android.widget.TextView;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
-import androidx.test.rule.GrantPermissionRule;
 import com.example.cleanrecovery.ui.activity.OnboardingActivity;
 import com.example.cleanrecovery.ui.activity.PermissionSetupActivity;
 import com.example.cleanrecovery.scan.ScanHistoryStore;
-import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import java.lang.reflect.Field;
@@ -23,10 +21,9 @@ import static org.junit.Assert.*;
 
 @RunWith(AndroidJUnit4.class)
 public class PermissionSetupUiTest {
-    @Rule public GrantPermissionRule notifications = GrantPermissionRule.grant(android.Manifest.permission.POST_NOTIFICATIONS);
     private final Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
 
-    @Test public void selectedTourReturnsFromDeniedOverlayWithoutLoopAndCanBeSkipped() throws Exception {
+    @Test public void launchDoesNotPromptAndLyricsReturnFromDenialWithoutLoop() throws Exception {
         Context context = instrumentation.getTargetContext();
         assertFalse("Run this test with the original ungranted overlay permission", Settings.canDrawOverlays(context));
         SharedPreferences history = context.getSharedPreferences("clean_recovery_scan_history", Context.MODE_PRIVATE);
@@ -40,24 +37,13 @@ public class PermissionSetupUiTest {
         android.app.Activity launcher = instrumentation.startActivitySync(new Intent(context,
                 com.example.cleanrecovery.ui.activity.MainActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_MULTIPLE_TASK));
-        OnboardingActivity activity = (OnboardingActivity) entry.waitForActivityWithTimeout(5000);
+        instrumentation.waitForIdleSync();
         instrumentation.removeMonitor(entry);
-        assertNotNull("Opening the app must show the permission tour after upgrade", activity);
+        assertEquals("Opening the app must not trigger unrelated permissions", 0, entry.getHits());
+        OnboardingActivity activity = launch(context);
         OnboardingActivity[] current = {activity};
-        SystemClock.sleep(500);
-        java.io.File folder = new java.io.File(context.getExternalFilesDir(null), "navigation-test"); folder.mkdirs();
-        android.graphics.Bitmap bitmap = instrumentation.getUiAutomation().takeScreenshot();
-        try (java.io.FileOutputStream out = new java.io.FileOutputStream(new java.io.File(folder, "permission-sheet.png"))) {
-            bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out);
-        } bitmap.recycle();
         try {
-            main(() -> {
-                boolean[] choices = (boolean[]) field(activity, "selected");
-                assertTrue(choices[0] && choices[1] && choices[2]);
-                assertFalse(choices[3] || choices[4] || choices[5] || choices[6]);
-                choices[1] = false; // Do not change the user's storage access in this test.
-                return null;
-            });
+            assertFalse(main(() -> (boolean) field(activity, "busy")));
             android.app.Instrumentation.ActivityMonitor monitor = instrumentation.addMonitor(OnboardingActivity.class.getName(), null, false);
             main(() -> { activity.recreate(); return null; });
             OnboardingActivity recreated = (OnboardingActivity) monitor.waitForActivityWithTimeout(4000);
@@ -65,7 +51,7 @@ public class PermissionSetupUiTest {
             assertNotNull(recreated);
             current[0] = recreated;
             main(() -> {
-                assertFalse(((boolean[]) field(recreated, "selected"))[1]);
+                assertFalse((boolean) field(recreated, "busy"));
                 ((TextView) field(recreated, "action")).performClick(); return null;
             });
             for (int i = 0; i < 50 && !settingsVisible(); i++) SystemClock.sleep(100);
@@ -78,7 +64,7 @@ public class PermissionSetupUiTest {
             }
             for (int i = 0; i < 40 && !(boolean) main(() -> field(recreated, "completed")); i++) SystemClock.sleep(100);
             android.view.accessibility.AccessibilityNodeInfo debugRoot = instrumentation.getUiAutomation().getRootInActiveWindow();
-            assertTrue("stage=" + main(() -> field(recreated, "stage")) + ", busy=" + main(() -> field(recreated, "busy"))
+            assertTrue("busy=" + main(() -> field(recreated, "busy"))
                     + ", destroyed=" + recreated.isDestroyed() + ", root=" + (debugRoot == null ? "null" : debugRoot.getPackageName()),
                     main(() -> (boolean) field(recreated, "completed")));
             assertFalse(Settings.canDrawOverlays(context));

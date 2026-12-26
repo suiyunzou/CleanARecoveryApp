@@ -29,6 +29,17 @@ public final class WechatDirectoryScannerAlgorithmTest {
         assertEquals(1, candidates.size());
     }
 
+    @Test
+    public void ordinaryVideoAndFavoriteDirectoriesAreNotWechatCaches() throws IOException {
+        File root = createTempDir("ordinary-media");
+        for (String dir : new String[]{"Video", "favorite", "image2"}) {
+            File folder = new File(root, dir);
+            assertTrue(folder.mkdir());
+            writeBytes(new File(folder, "photo.jpg"), 255, 216, 255, 224);
+        }
+        assertTrue(runScan(root, RecoveryType.IMAGE).isEmpty());
+    }
+
     private static List<RecoveryCandidate> runScan(File root, RecoveryType type) {
         WechatDirectoryScannerAlgorithm algorithm = new WechatDirectoryScannerAlgorithm();
         AlgorithmContext context = new AlgorithmContext(null, type);

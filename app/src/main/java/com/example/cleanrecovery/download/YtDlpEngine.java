@@ -1,29 +1,30 @@
 package com.example.cleanrecovery.download;
 
 import android.content.Context;
-import android.webkit.CookieManager;
-import com.example.cleanrecovery.proxy.ProxyEngine;
 import com.yausername.youtubedl_android.YoutubeDL;
 import com.yausername.youtubedl_android.YoutubeDLRequest;
-import com.yausername.ffmpeg.FFmpeg;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
-import java.net.URI;
-import java.util.LinkedHashMap;
-import java.util.Map;
 import kotlin.Unit;
 
 /** Runs actual yt-dlp and FFmpeg; all calls must run off the UI thread. */
 public final class YtDlpEngine {
+    static final String BUNDLED_VERSION = "2026.12.12";
     private static File pluginRoot;
+    private static Boolean isolatedRuntime;
     public interface Progress { void update(float percent, long eta, String line); }
 
     public static synchronized void init(Context context) throws Exception {
+        // The native libraries cache their first runtime for the lifetime of this process.
+        // Do not let a fixture reuse a normal session or the reverse, even after a failed init.
+        boolean isolated = context instanceof YtDlpStorage.Isolated;
+        if (isolatedRuntime != null && isolatedRuntime != isolated)
+            throw new IOException("Download runtime needs a separate process");
+        isolatedRuntime = isolated;
         YoutubeDL.getInstance().init(context.getApplicationContext());
-        FFmpeg.getInstance().init(context.getApplicationContext());
-        String bundle = "2026.08.19";
+        if (pluginRoot == null) YtDlpRuntime.prepare(context.getApplicationContext());
+        String bundle = BUNDLED_VERSION;
         android.content.SharedPreferences prefs = context.getSharedPreferences("download_engine", Context.MODE_PRIVATE);
         if (!bundle.equals(prefs.getString("bundle", ""))) {
             String installed = YoutubeDL.getInstance().version(context);
@@ -72,7 +73,7 @@ public final class YtDlpEngine {
                                 File work, String processId, Progress progress) throws Exception {
         init(context);
         YoutubeDLRequest request = request(url, work);
-        request.addOption("-f", choice.selector);
+        request.addOption("-f", choice.guardedSelector());
         if (choice.audioOnly) {
             // HLS audio may be raw AAC despite yt-dlp reporting ext=mp4. Package the
             // original audio codec into its proper container (AAC -> M4A, etc.) so
@@ -104,72 +105,63 @@ public final class YtDlpEngine {
         // Only yt-dlp's after_move output counts as success, never a .part or failed merge.
         for (String line : out.split("\\r?\\n")) {
             File file = new File(line.trim());
-            if (file.isFile() && file.length() > 0 && file.getCanonicalFile().getParentFile().equals(work.getCanonicalFile())
+            if (!"cookies.txt".equals(file.getName()) && file.isFile() && file.length() > 0 && file.getCanonicalFile().getParentFile().equals(work.getCanonicalFile())
                     && !file.getName().endsWith(".part")) return file;
         }
         throw new IOException("下载未生成完整文件");
     }
 
     public static void update(Context context) throws Exception {
+        updateIfNeeded(context);
+    }
+
+    static boolean updateIfNeeded(Context context) throws Exception {
+        if (context instanceof YtDlpStorage.Isolated) throw new IOException("隔离测试不支持在线更新");
         init(context);
-        YoutubeDL.getInstance().updateYoutubeDL(context, YoutubeDL.UpdateChannel._STABLE);
+        YoutubeDL.UpdateStatus result = YoutubeDL.getInstance().updateYoutubeDL(context, YoutubeDL.UpdateChannel._STABLE);
+        if (result == YoutubeDL.UpdateStatus.DONE) return true;
+        if (result == YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE) return false;
+        throw new IOException("未收到有效的引擎更新结果，请稍后重试");
     }
 
     private static YoutubeDLRequest request(String url, File work) throws Exception {
+        YoutubeDLRequest request = publicRequest(url, work);
+        // Load the app-owned plugins separately from the bundled engine.
+        request.addOption("--plugin-dirs", pluginRoot.getAbsolutePath());
+        return request;
+    }
+
+    // The site's webpage extractor also matches its CDN files and looks for HTML inside MP4 data.
+    // Use the same direct-file extractor for both the quality preview and the confirmed transfer.
+    static boolean isCctvMp4(String normalizedUrl) {
+        java.net.URI uri = java.net.URI.create(normalizedUrl);
+        String host = uri.getHost();
+        if (!"https".equalsIgnoreCase(uri.getScheme()) || host == null || uri.getRawUserInfo() != null
+                || (uri.getPort() != -1 && uri.getPort() != 443)) return false;
+        host = host.toLowerCase(java.util.Locale.ROOT);
+        return (host.endsWith(".cctv.cn") || host.endsWith(".cctv.com"))
+                && uri.getPath().toLowerCase(java.util.Locale.ROOT).endsWith(".mp4");
+    }
+
+    static YoutubeDLRequest publicRequest(String url, File work) throws Exception {
+        if (!YtDlpMedia.normalizeUrl(url).equals(url)) throw new IOException("请使用普通网页链接");
         if (!work.isDirectory() && !work.mkdirs()) throw new IOException("无法创建下载临时目录");
         YoutubeDLRequest request = new YoutubeDLRequest(url);
         request.addOption("--ignore-config");
-        // Only load the app-owned plugin; updating the official engine preserves it.
+        request.addOption("--no-cookies");
+        request.addOption("--no-cookies-from-browser");
         request.addOption("--no-plugin-dirs");
-        request.addOption("--plugin-dirs", pluginRoot.getAbsolutePath());
         request.addOption("--no-playlist");
+        if (isCctvMp4(url)) request.addOption("--use-extractors", "generic");
+        // Keep network access in yt-dlp. The packaged FFmpeg tools only process local media.
+        request.addOption("--downloader", "dash,m3u8:native");
         request.addOption("--socket-timeout", "25");
         request.addOption("--retries", "3");
         request.addOption("--fragment-retries", "3");
         request.addOption("--abort-on-unavailable-fragments");
-        ProxyEngine proxy = ProxyEngine.current();
-        if (proxy != null && proxy.isRunning() && proxy.httpPort() > 0)
-            request.addOption("--proxy", "http://" + ProxyEngine.localHost() + ":" + proxy.httpPort());
-        File cookies = new File(work, "cookies.txt");
-        writeCookies(url, cookies);
-        request.addOption("--cookies", cookies.getAbsolutePath());
         return request;
     }
 
-    /** Scope cookies to exact hosts. Do not turn cookies into a global HTTP header. */
-    private static void writeCookies(String url, File target) throws Exception {
-        String host = new URI(url).getHost().toLowerCase(java.util.Locale.ROOT);
-        Map<String, String> origins = new LinkedHashMap<>();
-        origins.put(host, url);
-        if (domain(host, "youtube.com") || domain(host, "youtu.be")) {
-            origins.put("www.youtube.com", "https://www.youtube.com/");
-            origins.put("youtube.com", "https://youtube.com/");
-        } else if (domain(host, "bilibili.com") || domain(host, "b23.tv")) {
-            origins.put("www.bilibili.com", "https://www.bilibili.com/");
-            origins.put("api.bilibili.com", "https://api.bilibili.com/");
-        } else if (domain(host, "douyin.com") || domain(host, "iesdouyin.com")) {
-            origins.put("www.douyin.com", "https://www.douyin.com/");
-            origins.put("www.iesdouyin.com", "https://www.iesdouyin.com/");
-        }
-        StringBuilder text = new StringBuilder("# Netscape HTTP Cookie File\n");
-        for (Map.Entry<String, String> origin : origins.entrySet()) {
-            String header = CookieManager.getInstance().getCookie(origin.getValue());
-            if (header == null) continue;
-            for (String pair : header.split(";")) {
-                int eq = pair.indexOf('=');
-                if (eq <= 0 || pair.contains("\n") || pair.contains("\r") || pair.contains("\t")) continue;
-                text.append(origin.getKey()).append("\tFALSE\t/\t")
-                        .append(origin.getValue().startsWith("https:") ? "TRUE" : "FALSE")
-                        .append("\t0\t").append(pair.substring(0, eq).trim()).append('\t')
-                        .append(pair.substring(eq + 1).trim()).append('\n');
-            }
-        }
-        try (FileOutputStream stream = new FileOutputStream(target)) {
-            stream.write(text.toString().getBytes(StandardCharsets.UTF_8));
-        }
-    }
-
-    private static boolean domain(String host, String root) { return host.equals(root) || host.endsWith("." + root); }
     private static void checkInterrupted() throws InterruptedException {
         if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
     }

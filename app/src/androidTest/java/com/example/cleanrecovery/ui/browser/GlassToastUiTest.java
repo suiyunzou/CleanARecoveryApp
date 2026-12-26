@@ -6,17 +6,15 @@ import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Rect;
 import android.graphics.drawable.GradientDrawable;
-import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
-import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.TextView;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
-import com.example.cleanrecovery.ui.activity.BrowserHomeCustomizeActivity;
+import com.example.cleanrecovery.ui.activity.BrowserSettingsActivity;
 import com.example.cleanrecovery.ui.widget.GlassToast;
 import java.util.concurrent.FutureTask;
 import org.junit.Test;
@@ -28,7 +26,7 @@ public class GlassToastUiTest {
     private final android.app.Instrumentation instrument=InstrumentationRegistry.getInstrumentation();
     interface Work<T>{T run() throws Exception;}
     private <T>T main(Work<T> work)throws Exception{FutureTask<T> task=new FutureTask<>(work::run);instrument.runOnMainSync(task);return task.get();}
-    private Activity launch(){return instrument.startActivitySync(new Intent(instrument.getTargetContext(),BrowserHomeCustomizeActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));}
+    private Activity launch(){return instrument.startActivitySync(new Intent(instrument.getTargetContext(),BrowserSettingsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));}
     private Object field(Object target,String name)throws Exception{java.lang.reflect.Field f=GlassToast.class.getDeclaredField(name);f.setAccessible(true);return f.get(target);}
     private Dialog dialog()throws Exception{return main(()->{Object active=field(null,"active");return active==null?null:(Dialog)field(active,"dialog");});}
     private int images(View v){int n=v instanceof ImageView?1:0;if(v instanceof ViewGroup)for(int i=0;i<((ViewGroup)v).getChildCount();i++)n+=images(((ViewGroup)v).getChildAt(i));return n;}
@@ -36,27 +34,42 @@ public class GlassToastUiTest {
         android.graphics.Bitmap b=instrument.getUiAutomation().takeScreenshot();
         try(java.io.FileOutputStream out=new java.io.FileOutputStream(new java.io.File(instrument.getTargetContext().getExternalFilesDir(null),name+".png"))){b.compress(android.graphics.Bitmap.CompressFormat.PNG,100,out);}b.recycle();
     }
-    @Test public void resetStyleFeedbackIsTextOnlyAndDoesNotTakeFocus()throws Exception{
-        Activity activity=launch();GlassToast toast=GlassToast.makeText(activity,"已重置主页定制",GlassToast.LENGTH_LONG);
+    @Test public void settingsFeedbackIsTextOnlyAndDoesNotTakeFocus()throws Exception{
+        Activity activity=launch();
+        GlassToast toast=GlassToast.makeText(activity,"已保存设置",GlassToast.LENGTH_LONG);
+        Dialog[] sheet = {null};
         try{
-            main(()->{java.lang.reflect.Method m=BrowserHomeCustomizeActivity.class.getDeclaredMethod("showAdvancedSheet");m.setAccessible(true);m.invoke(activity);return null;});
-            View focus=main(activity::getCurrentFocus);
+            TextView focus = main(() -> {
+                android.widget.LinearLayout content = ViaBottomSheet.content(activity);
+                TextView action = ViaBottomSheet.button(activity, "完成", true);
+                action.setFocusableInTouchMode(true);
+                content.addView(action);
+                sheet[0] = ViaBottomSheet.show(activity, content);
+                assertTrue(action.requestFocus());
+                return action;
+            });
+            instrument.waitForIdleSync();
+            assertSame(focus, main(sheet[0]::getCurrentFocus));
             toast.show();Thread.sleep(500);Dialog shown=dialog();assertNotNull(shown);
             main(()->{
                 View root=shown.getWindow().getDecorView();TextView label=root.findViewWithTag("glass-toast-message");
-                assertEquals("已重置主页定制",label.getText().toString());assertEquals(0,images(root));
+                assertEquals("已保存设置",label.getText().toString());assertEquals(0,images(root));
                 int flags=shown.getWindow().getAttributes().flags;
                 assertTrue((flags&WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)!=0);
                 assertTrue((flags&WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)!=0);
                 assertEquals(0,flags&WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-                assertSame(focus,activity.getCurrentFocus());
+                assertTrue(sheet[0].isShowing());
+                assertSame(focus,sheet[0].getCurrentFocus());
                 GradientDrawable background=(GradientDrawable)shown.getWindow().getDecorView().getBackground();
                 int alpha=Color.alpha(background.getColor().getDefaultColor());assertTrue(alpha>0&&alpha<255);
                 Rect bounds=new Rect();assertTrue(label.getGlobalVisibleRect(bounds));assertEquals(label.getHeight(),bounds.height());
                 return null;
-            });snapshot("glass-toast-customize");
+            });snapshot("glass-toast-settings");
             toast.cancel();instrument.waitForIdleSync();assertNull(dialog());
-        }finally{toast.cancel();main(()->{activity.finish();return null;});}
+        }finally{
+            toast.cancel();
+            main(() -> { if (sheet[0] != null) sheet[0].dismiss(); activity.finish(); return null; });
+        }
     }
     @Test public void workerContextReplacementTimeoutAndActivityExitAreSafe()throws Exception{
         Activity activity=launch();GlassToast first=GlassToast.makeText(instrument.getTargetContext(),"第一条提示",GlassToast.LENGTH_LONG);

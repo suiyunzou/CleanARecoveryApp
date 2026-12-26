@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="recycle_operation_busy">A file operation is still in progress</string>
+    <string name="recycle_no_capacity">Not enough room in the recycle bin. Original files were kept.</string>
+    <string name="recycle_not_completed">Check access, file changes or storage location. Only empty folders on the same volume can be moved to the bin.</string>
+    <string name="recycle_partial">%1$d item(s) skipped. %2$s</string>
+    <string name="recycle_undo_skipped">Could not safely undo %1$d item(s). Check the files or recycle bin.</string>
+    <string name="recycle_nothing_to_clear">There are no verified items to delete</string>
+    <string name="recycle_confirm_count">Permanently delete the %1$d listed item(s)? New, changed and unverified items will be kept.</string>
+    <string name="recycle_clear_skipped">Some items changed or could not be deleted. Check the list.</string>
+    <string name="recycle_offer_export">The original location is occupied or unavailable, or the item has changed. Try saving a copy in Recovered?</string>
+    <string name="recycle_export">Save copy</string>
+    <string name="recycle_exported">Copy saved to %1$s. The recycle bin item was kept.</string>
+    <string name="recycle_pending">Unverified entry. Save a copy to check the contents.</string>
+    <string name="recycle_expiry">Expires %1$s</string>
+    <string name="recycle_incomplete_entry">Incomplete move. No verified copy is available. Check the original location.</string>
+    <string name="recycle_unverified">Unverified contents</string>
+    <string name="recycle_confirm_unverified">This entry has an interrupted or damaged record. Its %1$s of data may be incomplete or unrelated to the original file. Save the available bytes as a separate .bin file in Recovered? The source will be kept.</string>
+    <string name="recycle_unverified_exported">Unverified bytes saved to %1$s. The original entry was kept.</string>
+</resources>

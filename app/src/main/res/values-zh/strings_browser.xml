@@ -44,7 +44,6 @@
     <string name="via_page_resource_none">这个页面没有资源。</string>
     <string name="via_page_resource_note">注：音乐或视频在播放时更容易被获取。资源嗅探不支持部分网站。</string>
     <string name="via_network_log_none">这个页面没有网络日志。</string>
-    <string name="via_proxy_locked">代理入口不可移除</string>
     <string name="via_add_to_home_fav">添加到主页收藏</string>
     <string name="via_search_engine">搜索引擎</string>
 

@@ -39,12 +39,11 @@ import java.util.Set;
  * RecyclerView+PagerSnapHelper 平滑翻页；每页显式两行、每行五列等宽布局；
  * 圆点为真实 View（4dp，选中 #202020 / 未选 #D9D9D9）；
  * 图标为 VIA 原版资源（via_menu_*.png），两行各 86dp，文字适应系统字号。
- * 代理为本工程自有功能：强制可见、定制菜单中不可移除。
  */
 public final class BrowserBottomMenu {
     public static final int PAGE_SIZE = 10;
 
-    /** VIA 默认显示于菜单的 31 项（含本工程代理扩展，4 页）。 */
+    /** 首次使用时显示的菜单项。 */
     private static final String[] VIA_DEFAULT_VISIBLE = {
             "menu_night", "menu_bookmarks", "menu_history", "menu_download", "menu_incognito",
             "menu_share", "menu_add_bookmark", "menu_ua", "menu_tools", "menu_settings",
@@ -52,7 +51,7 @@ public final class BrowserBottomMenu {
             "menu_fullscreen", "menu_image_mode", "menu_sniff", "menu_useragent", "menu_network_log",
             "menu_scan", "menu_add_to_home", "menu_read_aloud", "menu_ai", "menu_rotation",
             "menu_adblock", "menu_mark_ad", "menu_font_size", "menu_clear_data", "menu_customize_menu",
-            "menu_proxy", "menu_douyin_mode"
+            "menu_douyin_mode"
     };
 
     /** VIA 定制页底部「可添加」池（默认隐藏）。 */
@@ -126,6 +125,10 @@ public final class BrowserBottomMenu {
     }
 
     public void show() {
+        show(null);
+    }
+
+    public void show(Runnable switchTools) {
         dialog = new Dialog(activity);
         LinearLayout root = new LinearLayout(activity);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -168,6 +171,11 @@ public final class BrowserBottomMenu {
 
         LinearLayout footer = new LinearLayout(activity);
         footer.setGravity(Gravity.CENTER_VERTICAL);
+        if (switchTools != null) {
+            ImageView tools = footerButton(R.drawable.core_ic_menu, activity.getString(R.string.core_nav_open),
+                    v -> { dialog.dismiss(); switchTools.run(); });
+            footer.addView(tools, new LinearLayout.LayoutParams(dp(52), dp(48)));
+        }
         footer.addView(new Space(activity),
                 new LinearLayout.LayoutParams(0, dp(44), 4f));
         footer.addView(footerButton(
@@ -473,11 +481,6 @@ public final class BrowserBottomMenu {
         activeAdapter.setOnTap(position -> {
             if (position < 0 || position >= active.size()) return;
             Entry moved = active.get(position);
-            if ("menu_proxy".equals(moved.resourceName)) {
-                com.example.cleanrecovery.ui.widget.GlassToast.makeText(activity, R.string.via_proxy_locked,
-                        com.example.cleanrecovery.ui.widget.GlassToast.LENGTH_SHORT).show();
-                return;
-            }
             active.remove(position);
             moved.visible = false;
             available.add(moved);
@@ -619,10 +622,7 @@ public final class BrowserBottomMenu {
         for (String name : order) {
             Entry entry = byName.remove(name);
             if (entry == null) continue;
-            if ("menu_proxy".equals(name)) {
-                // 代理是本工程自有功能：无条件保留可见，任何隐藏记录都无效
-                entry.visible = true;
-            } else if (defaults) {
+            if (defaults) {
                 entry.visible = defaultVisible.contains(name);
             } else {
                 entry.visible = !hidden.contains(name);
@@ -630,7 +630,7 @@ public final class BrowserBottomMenu {
             result.add(entry);
         }
         for (Entry leftover : byName.values()) {
-            leftover.visible = "menu_proxy".equals(leftover.resourceName);
+            leftover.visible = false;
             result.add(leftover);
         }
         return result;

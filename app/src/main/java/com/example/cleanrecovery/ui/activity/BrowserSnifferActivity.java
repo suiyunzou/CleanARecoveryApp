@@ -31,8 +31,7 @@ import android.widget.TextView;
 import com.example.cleanrecovery.ui.widget.GlassToast;
 
 import com.example.cleanrecovery.R;
-import com.example.cleanrecovery.background.DownloadTaskDbHelper;
-import com.example.cleanrecovery.download.UniversalDownloadManager;
+import com.example.cleanrecovery.ui.browser.BrowserFileDownloads;
 import com.example.cleanrecovery.ui.browser.BrowserPrefs;
 import com.example.cleanrecovery.ui.browser.SnifferLog;
 import com.example.cleanrecovery.ui.widget.SystemUiHelper;
@@ -59,7 +58,6 @@ public final class BrowserSnifferActivity extends Activity {
     private final List<SnifferLog.Entry> entries = SnifferLog.snapshot();
     private EntryAdapter adapter;
     private final SimpleDateFormat timeFmt = new SimpleDateFormat("HH:mm:ss", Locale.getDefault());
-    private final Handler main = new Handler(Looper.getMainLooper());
 
     private final class EntryAdapter extends android.widget.BaseAdapter {
         @Override public int getCount() { return entries.size(); }
@@ -182,22 +180,25 @@ public final class BrowserSnifferActivity extends Activity {
 
     private void showEntryMenu(String url) {
         String[] items = {
-                getString(R.string.via_menu_download),
+                "另存原始文件或清单",
                 getString(R.string.via_bk_open_newtab),
                 getString(R.string.via_bk_copy_link),
-                "调用外部播放器播放"
+                "调用外部播放器播放",
+                "交给视频下载，解析后保存成片"
         };
         new ViaDialogBuilder(this)
                 .setTitle(shortOf(url))
                 .setItems(items, (dialog, which) -> {
                     if (which == 0) {
-                        download(url);
+                        BrowserFileDownloads.confirm(this, url, null, null, null, null, -1, null);
                     } else if (which == 1) {
                         openEntry(url);
                     } else if (which == 2) {
                         ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
                         if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("url", url));
                         GlassToast.makeText(this, R.string.via_copied, GlassToast.LENGTH_SHORT).show();
+                    } else if (which == 4) {
+                        BrowserFileDownloads.video(this, url);
                     } else {
                         playWithExternalPlayer(url);
                     }
@@ -225,75 +226,9 @@ public final class BrowserSnifferActivity extends Activity {
         }
     }
 
-    /** 直接下载（UniversalDownloadManager），进度/结果写入任务库供下载页展示。 */
-    private void download(String url) {
-        DownloadTaskDbHelper taskDb = DownloadTaskDbHelper.getInstance(this);
-        String fileName = fileNameOf(url);
-        final int taskId = taskDb.startSniffedTask(url, null, "", fileName,
-                DownloadTaskDbHelper.categoryOf(url, null));
-        File dir = downloadDir();
-        File outFile = new File(dir, fileName);
-        GlassToast.makeText(this, R.string.via_menu_download, GlassToast.LENGTH_SHORT).show();
-        new Thread(() -> {
-            try {
-                new UniversalDownloadManager().downloadSmart(url, outFile,
-                        new com.example.cleanrecovery.download.DownloadProgressCallback() {
-                            @Override public void onProgress(long downloadedBytes, long totalBytes,
-                                                             long speedBps, int percent) {
-                                if (taskId > 0) taskDb.updateProgress(taskId, downloadedBytes, totalBytes);
-                            }
-                            @Override public void onStatusChanged(String status, String message) { }
-                            @Override public void onComplete(String path) {
-                                File f = new File(path);
-                                if (taskId > 0) {
-                                    taskDb.finishSniffedTask(taskId, path, f.isFile() ? f.length() : 0);
-                                }
-                            }
-                            @Override public void onError(String errorCode, String message) {
-                                if (taskId > 0) taskDb.failSniffedTask(taskId, message);
-                            }
-                        });
-            } catch (Exception e) {
-                if (taskId > 0) taskDb.failSniffedTask(taskId, e.getMessage());
-                main.post(() -> GlassToast.makeText(this,
-                        R.string.via_downloads_file_missing, GlassToast.LENGTH_SHORT).show());
-            }
-        }).start();
-    }
-
-    private File downloadDir() {
-        // P0③ 下载目录合一：设置→下载目录 优先，不可用回退历史路径
-        File configured = new BrowserPrefs(this).downloadDirFile();
-        if (configured != null) return configured;
-        File externalRoot = Environment.getExternalStorageDirectory();
-        File dir;
-        if (externalRoot != null && "mounted".equals(Environment.getExternalStorageState())) {
-            dir = new File(new File(externalRoot, "DataRecovery"), "Downloads");
-        } else {
-            File base = getExternalFilesDir(null);
-            if (base == null) base = getFilesDir();
-            dir = new File(base, "DataRecovery/Downloads");
-        }
-        if (!dir.exists() && !dir.mkdirs()) {
-            dir = getExternalFilesDir(null);
-            if (dir == null) dir = getFilesDir();
-        }
-        return dir;
-    }
-
     private static String shortOf(String url) {
         if (url == null) return "";
         return url.length() > 80 ? url.substring(0, 80) + "…" : url;
-    }
-
-    private static String fileNameOf(String url) {
-        String path = url;
-        int q = path.indexOf('?');
-        if (q >= 0) path = path.substring(0, q);
-        int slash = path.lastIndexOf('/');
-        String name = slash >= 0 ? path.substring(slash + 1) : path;
-        if (name.isEmpty()) name = "resource_" + System.currentTimeMillis();
-        return name;
     }
 
     private int dp(int v) {

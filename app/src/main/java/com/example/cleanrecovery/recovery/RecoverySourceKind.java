@@ -14,5 +14,7 @@ public enum RecoverySourceKind {
     /** Evidence from scan logs/metadata only; no bytes were ever recovered. */
     LOG_EVIDENCE_ONLY,
     /** Candidates carved from an offline (root) partition image stream. */
-    OFFLINE_CARVE
+    OFFLINE_CARVE,
+    /** Explicitly selected partition image, deleted directory entry, inferred continuous range. */
+    FAT32_DELETED
 }

@@ -6,7 +6,6 @@ import com.example.cleanrecovery.ui.widget.SystemUiHelper;
 
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.content.DialogInterface;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -29,7 +28,7 @@ import java.util.Locale;
 /**
  * 回收站浏览/恢复/彻底删除界面。
  *
- * - 进入时自动清理已过期条目（>30 天）。
+ * - 未提交或索引损坏的条目只允许另存副本。
  * - 列表项展示原文件名、原路径、大小、删除时间、过期时间。
  * - 单项支持「恢复」「彻底删除」。
  * - 顶部支持「清空回收站」。
@@ -68,8 +67,9 @@ public final class RecycleBinActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        super.onDestroy();
+        mainHandler.removeCallbacksAndMessages(null);
         recycleBin.shutdown();
+        super.onDestroy();
     }
 
     private void reload() {
@@ -79,6 +79,7 @@ public final class RecycleBinActivity extends Activity {
                 mainHandler.post(new Runnable() {
                     @Override
                     public void run() {
+                        if (isFinishing() || isDestroyed()) return;
                         adapter.submit(entries);
                         updateSummary(entries);
                     }
@@ -104,83 +105,136 @@ public final class RecycleBinActivity extends Activity {
     }
 
     private void confirmClearAll() {
+        List<RecycleBin.RecycleEntry> confirmed = new ArrayList<>();
+        for (RecycleBin.RecycleEntry entry : adapter.items) {
+            if (!entry.quarantined) confirmed.add(entry);
+        }
+        if (confirmed.isEmpty()) {
+            GlassToast.makeText(this, R.string.recycle_nothing_to_clear, GlassToast.LENGTH_SHORT).show();
+            return;
+        }
         new AlertDialog.Builder(this)
                 .setTitle(R.string.file_browser_recycle_bin_clear)
-                .setMessage(R.string.file_browser_recycle_bin_clear_confirm)
-                .setPositiveButton(R.string.file_browser_recycle_bin_clear, new DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(DialogInterface dialog, int which) {
-                        recycleBin.emptyAll(new RecycleBin.OpCallback() {
-                            @Override
-                            public void onComplete(final boolean success, String message) {
-                                mainHandler.post(new Runnable() {
-                                    @Override
-                                    public void run() {
-                                        if (success) {
-                                            reload();
-                                        } else {
-                                            GlassToast.makeText(RecycleBinActivity.this,
-                                                    R.string.file_browser_delete_failed,
-                                                    GlassToast.LENGTH_SHORT).show();
-                                        }
-                                    }
-                                });
-                            }
-                        });
-                    }
-                })
+                .setMessage(getString(R.string.recycle_confirm_count, confirmed.size()))
+                .setPositiveButton(R.string.file_browser_recycle_bin_clear, (dialog, which) ->
+                        recycleBin.emptyConfirmed(confirmed, this::onDeleteFinished))
                 .setNegativeButton(android.R.string.cancel, null)
                 .show();
     }
 
-    private void restoreEntry(final RecycleBin.RecycleEntry entry) {
-        recycleBin.restore(entry.id, new RecycleBin.OpCallback() {
-            @Override
-            public void onComplete(final boolean success, final String message) {
-                mainHandler.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        if (success) {
-                            GlassToast.makeText(RecycleBinActivity.this,
-                                    String.format(Locale.US,
-                                            getString(R.string.file_browser_recycle_bin_restore_ok),
-                                            message),
-                                    GlassToast.LENGTH_LONG).show();
-                            reload();
-                        } else {
-                            GlassToast.makeText(RecycleBinActivity.this,
-                                    R.string.file_browser_recycle_bin_restore_failed,
-                                    GlassToast.LENGTH_SHORT).show();
-                        }
-                    }
-                });
+    private void onDeleteFinished(boolean success, String ignored) {
+        mainHandler.post(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            if (!success) {
+                GlassToast.makeText(this, R.string.recycle_clear_skipped, GlassToast.LENGTH_LONG).show();
             }
+            reload();
         });
     }
 
-    private void permanentDeleteEntry(final RecycleBin.RecycleEntry entry) {
+    private int browseRequest;
+
+    private void openFolder(RecycleBin.RecycleEntry entry, RecycleBin.FolderFile parent) {
+        int request = ++browseRequest;
+        recycleBin.browseFolder(entry, parent, files -> mainHandler.post(() -> {
+            if (isDestroyed() || isFinishing() || request != browseRequest) return;
+            if (files.isEmpty()) {
+                GlassToast.makeText(this, R.string.core_recovery_folderNoFiles, GlassToast.LENGTH_LONG).show();
+                return;
+            }
+            String[] labels = new String[files.size()];
+            for (int i = 0; i < labels.length; i++) {
+                RecycleBin.FolderFile file = files.get(i);
+                labels[i] = file.name + (file.directory ? "  ›" : " · " + formatSize(file.size));
+            }
+            new AlertDialog.Builder(this).setTitle(parent == null ? entry.originalName : parent.name)
+                    .setItems(labels, (dialog, index) -> {
+                        RecycleBin.FolderFile chosen = files.get(index);
+                        if (chosen.directory) openFolder(entry, chosen);
+                        else reviewFile(entry, chosen);
+                    }).setNegativeButton(android.R.string.cancel, null).show();
+        }));
+    }
+
+    private void reviewFile(RecycleBin.RecycleEntry entry, RecycleBin.FolderFile chosen) {
+        int request = ++browseRequest;
+        GlassToast.makeText(this, R.string.core_recovery_folderChecking, GlassToast.LENGTH_SHORT).show();
+        recycleBin.reviewFolderFile(entry, chosen, files -> mainHandler.post(() -> {
+            if (isDestroyed() || isFinishing() || request != browseRequest) return;
+            if (files.isEmpty()) {
+                GlassToast.makeText(this, R.string.core_recovery_vault_changed, GlassToast.LENGTH_LONG).show();
+                reload();
+                return;
+            }
+            RecycleBin.FolderFile reviewed = files.get(0);
+            new AlertDialog.Builder(this).setTitle(R.string.recycle_export)
+                    .setMessage(getString(R.string.core_recovery_folderConfirm, reviewed.name, formatSize(reviewed.size)))
+                    .setPositiveButton(R.string.recycle_export, (dialog, which) ->
+                            recycleBin.exportFolderFile(entry, reviewed, this::onExportFinished))
+                    .setNegativeButton(android.R.string.cancel, null).show();
+        }));
+    }
+
+    private void restoreEntry(RecycleBin.RecycleEntry entry) {
+        if (entry.canBrowseFolder()) {
+            openFolder(entry, null);
+            return;
+        }
+        if (entry.canExportUnverified()) {
+            new AlertDialog.Builder(this)
+                    .setTitle(R.string.recycle_unverified)
+                    .setMessage(getString(R.string.recycle_confirm_unverified, formatSize(entry.size)))
+                    .setPositiveButton(R.string.recycle_export, (dialog, which) ->
+                            recycleBin.exportUnverified(entry, (success, path) ->
+                                    showExportResult(success, path, R.string.recycle_unverified_exported)))
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .show();
+            return;
+        }
+        if (!entry.canExport()) return;
+        if (entry.quarantined) {
+            recycleBin.export(entry, this::onExportFinished);
+            return;
+        }
+        recycleBin.restore(entry, (success, message) -> mainHandler.post(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            if (success) {
+                GlassToast.makeText(this, getString(R.string.file_browser_recycle_bin_restore_ok, message),
+                        GlassToast.LENGTH_LONG).show();
+            } else {
+                new AlertDialog.Builder(this)
+                        .setTitle(R.string.file_browser_recycle_bin_restore_failed)
+                        .setMessage(R.string.recycle_offer_export)
+                        .setPositiveButton(R.string.recycle_export, (dialog, which) ->
+                                recycleBin.export(entry, this::onExportFinished))
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .show();
+            }
+            reload();
+        }));
+    }
+
+    private void onExportFinished(boolean success, String path) {
+        showExportResult(success, path, R.string.recycle_exported);
+    }
+
+    private void showExportResult(boolean success, String path, int successMessage) {
+        mainHandler.post(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            String result = success ? getString(successMessage, path)
+                    : getString(R.string.file_browser_recycle_bin_restore_failed);
+            GlassToast.makeText(this, result, GlassToast.LENGTH_LONG).show();
+            reload();
+        });
+    }
+
+    private void permanentDeleteEntry(RecycleBin.RecycleEntry entry) {
+        if (entry.quarantined) return;
         new AlertDialog.Builder(this)
                 .setTitle(R.string.file_browser_recycle_bin_delete_permanent)
                 .setMessage(getString(R.string.file_browser_delete_confirm, entry.originalName))
-                .setPositiveButton(R.string.file_browser_recycle_bin_delete_permanent, new DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(DialogInterface dialog, int which) {
-                        recycleBin.permanentDelete(entry.id, new RecycleBin.OpCallback() {
-                            @Override
-                            public void onComplete(final boolean success, String message) {
-                                mainHandler.post(new Runnable() {
-                                    @Override
-                                    public void run() {
-                                        if (success) reload();
-                                        else GlassToast.makeText(RecycleBinActivity.this,
-                                                R.string.file_browser_delete_failed,
-                                                GlassToast.LENGTH_SHORT).show();
-                                    }
-                                });
-                            }
-                        });
-                    }
-                })
+                .setPositiveButton(R.string.file_browser_recycle_bin_delete_permanent, (dialog, which) ->
+                        recycleBin.permanentDelete(entry, this::onDeleteFinished))
                 .setNegativeButton(android.R.string.cancel, null)
                 .show();
     }
@@ -218,12 +272,29 @@ public final class RecycleBinActivity extends Activity {
         public void onBindViewHolder(@NonNull VH holder, int position) {
             RecycleBin.RecycleEntry entry = items.get(position);
             holder.name.setText(entry.originalName);
-            holder.path.setText(entry.originalPath);
-            String meta = formatSize(entry.size)
-                    + " | " + DateFormat.getDateTimeInstance().format(new Date(entry.deletedAt))
-                    + " | " + getString(R.string.file_browser_recycle_bin_restore) + ": "
-                    + DateFormat.getDateTimeInstance().format(new Date(entry.expiresAt));
-            holder.meta.setText(meta);
+            holder.path.setText(entry.quarantined ? getString(R.string.recycle_pending) : entry.originalPath);
+            holder.path.setVisibility(entry.canExport() ? View.VISIBLE : View.GONE);
+            holder.restore.setVisibility(entry.canExport() || entry.canExportUnverified()
+                    || entry.canBrowseFolder() ? View.VISIBLE : View.GONE);
+            String meta = formatSize(entry.size);
+            if (!entry.quarantined) {
+                meta += " | " + DateFormat.getDateTimeInstance().format(new Date(entry.deletedAt));
+                if (entry.hasAutomaticExpiry()) {
+                    meta += " | " + getString(R.string.recycle_expiry,
+                            DateFormat.getDateTimeInstance().format(new Date(entry.expiresAt)));
+                }
+            }
+            if (entry.canBrowseFolder()) {
+                holder.meta.setText(R.string.core_recovery_folderNotice);
+            } else if (entry.canExportUnverified()) {
+                holder.meta.setText(meta + " | " + getString(R.string.recycle_unverified));
+            } else {
+                holder.meta.setText(entry.canExport() ? meta : getString(R.string.recycle_incomplete_entry));
+            }
+            holder.restore.setText(entry.canBrowseFolder() ? R.string.core_recovery_folderBrowse
+                    : entry.quarantined ? R.string.recycle_export
+                    : R.string.file_browser_recycle_bin_restore);
+            holder.delete.setVisibility(entry.quarantined ? View.GONE : View.VISIBLE);
             holder.restore.setOnClickListener(v -> restoreEntry(entry));
             holder.delete.setOnClickListener(v -> permanentDeleteEntry(entry));
         }

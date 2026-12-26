@@ -183,6 +183,12 @@ public final class RecoveryScanner {
         }
 
         String extension = extensionOf(file);
+        if (type == null) {
+            if (VIDEO_EXTENSIONS.contains(extension)) type = RecoveryType.VIDEO;
+            else if (AUDIO_EXTENSIONS.contains(extension)) type = RecoveryType.AUDIO;
+            else if (DOCUMENT_EXTENSIONS.contains(extension)) type = RecoveryType.DOCUMENT;
+            else type = RecoveryType.IMAGE;
+        }
         if (type == RecoveryType.IMAGE) {
             return inspectImage(file, extension);
         }

@@ -1,6 +1,6 @@
 package com.example.cleanrecovery.algorithm;
 
-import android.os.Environment;
+import com.example.cleanrecovery.experiment.jpeg.JpegBlobCarver;
 
 import com.example.cleanrecovery.recovery.RecoveryScanner;
 import com.example.cleanrecovery.scan.ScanLimits;
@@ -80,20 +80,39 @@ final class SignatureSnifferSupport {
 
     private void probeAndEmit(File file, AlgorithmContext context, AlgorithmCallback callback) {
         try {
+            String path = file.getAbsolutePath();
+            if (!AccessibleSignatureSnifferAlgorithm.hasRecoveryEvidence(path)
+                    || !file.getAbsoluteFile().equals(file.getCanonicalFile())) return;
             FileSignatureProbe.ProbeResult result = FileSignatureProbe.probe(file);
-            if (result == null || result.type != context.type) {
+            if (result == null || (context.type != null && result.type != context.type)) {
                 return;
             }
-            RecoveryCandidate candidate = new RecoveryCandidate.Builder()
+            boolean lost = isLostDirPath(path);
+            String id = lost ? LostDirOrphanSnifferAlgorithm.ID : AccessibleSignatureSnifferAlgorithm.ID;
+            RecoveryCandidate.Builder candidate = new RecoveryCandidate.Builder()
                     .candidateId(file.getAbsolutePath())
                     .sourceKind(CandidateSourceKind.ACCESSIBLE_SIGNATURE_MATCH)
                     .sourceUriOrPath(file.getAbsolutePath())
-                    .extractionMethod("accessible_signature_sniffer")
+                    .extractionMethod(id)
                     .byteLength(file.length())
-                    .mimeDetected(result.mimeDetected)
-                    .build();
-            callback.onCandidate(candidate);
-        } catch (IOException ignored) {
+                    .mimeDetected(result.mimeDetected);
+            if ("image/jpeg".equals(result.mimeDetected)) {
+                // A leading FF D8 FF alone tells us nothing about the usable extent.
+                java.util.List<RecoveryCandidate> hits = new JpegBlobCarver().carve(file, new JpegBlobCarver.Progress() {
+                    @Override public void onCandidateFound(RecoveryCandidate hit) {
+                        // Only the complete file range is eligible for this source kind.
+                    }
+                    @Override public boolean isCancelled() { return callback.isCancelled(); }
+                    @Override public void onLimitReached() { callback.onAlgorithmEvent(AlgorithmEvent.partial(id)); }
+                });
+                if (hits.size() != 1) return;
+                RecoveryCandidate image = hits.get(0);
+                if (image.extractionOffsetStart != 0 || image.byteLength != file.length()) return;
+                candidate.sha256(image.sha256).decodeStatus(image.decodeStatus)
+                        .width(image.width).height(image.height);
+            }
+            if (!callback.isCancelled()) callback.onCandidate(candidate.build());
+        } catch (IOException | SecurityException ignored) {
             // Skip unreadable files.
         }
     }

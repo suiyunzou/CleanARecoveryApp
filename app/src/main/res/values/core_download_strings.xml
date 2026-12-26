@@ -1,0 +1,23 @@
+<resources>
+    <string name="core_download_title">Video downloads</string>
+    <string name="core_download_back">Back</string>
+    <string name="core_download_engine">Engine update</string>
+    <string name="core_download_links">Paste up to 20 links at once</string>
+    <string name="core_download_input">Paste links or shared text</string>
+    <string name="core_download_paste">Paste</string>
+    <string name="core_download_clear">Clear</string>
+    <string name="core_download_folder">Save to</string>
+    <string name="core_download_resolve">Analyze links</string>
+    <string name="core_download_start">Download selection</string>
+    <string name="core_download_retry">Retry items</string>
+    <string name="core_download_pause">Pause</string>
+    <string name="core_download_cancel">Cancel download</string>
+    <string name="core_download_list">This batch</string>
+    <string name="core_download_empty">No video tasks yet</string>
+    <string name="core_download_ready">Tap the up arrow to analyze links</string>
+    <string name="core_download_save_draft">Save draft for the next batch</string>
+    <string name="core_web_downloads">Browser downloads</string>
+    <string name="core_download_update_message">Check for and install a yt-dlp update online.</string>
+    <string name="core_download_to_batch">Show current links</string>
+    <string name="core_download_to_draft">Show draft</string>
+</resources>

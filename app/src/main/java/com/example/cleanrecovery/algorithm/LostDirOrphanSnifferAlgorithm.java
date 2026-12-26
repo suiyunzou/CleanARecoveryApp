@@ -4,7 +4,6 @@ import android.os.Environment;
 
 import com.example.cleanrecovery.R;
 import com.example.cleanrecovery.recovery.RecoveryType;
-import com.example.cleanrecovery.experiment.cache.CacheProfileRegistry;
 
 import java.io.File;
 
@@ -46,14 +45,7 @@ public final class LostDirOrphanSnifferAlgorithm implements RecoveryAlgorithm {
                 new SignatureSnifferSupport.FileFilter() {
                     @Override
                     public boolean shouldProbe(File file) {
-                        String path = file.getAbsolutePath();
-                        if (SignatureSnifferSupport.isLostDirPath(path)) {
-                            return true;
-                        }
-                        if (SignatureSnifferSupport.isExtensionless(file)) {
-                            return true;
-                        }
-                        return CacheProfileRegistry.matchPath(path) != null;
+                        return SignatureSnifferSupport.isLostDirPath(file.getAbsolutePath());
                     }
                 }
         );

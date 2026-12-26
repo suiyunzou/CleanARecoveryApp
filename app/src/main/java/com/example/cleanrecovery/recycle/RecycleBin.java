@@ -2,54 +2,36 @@ package com.example.cleanrecovery.recycle;
 
 import com.example.cleanrecovery.util.PathManager;
 
-import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.DataInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
-import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
+import static com.example.cleanrecovery.recycle.CheckedFiles.LOCK;
+
 /**
- * 文件回收站系统。
- *
- * 设计要点：
- *  - 暂存：删除文件时不直接 delete，而是移动到 .trash/<uuid>/ 下，并写 meta.json。
- *  - 恢复：根据 meta.json 记录的原路径，将文件移回原位置（冲突时自动重命名）。
- *  - 彻底删除：从回收站物理删除文件与元数据。
- *  - 定时清理：超过保留期（默认 30 天）的条目在 list/cleanup 时自动彻底删除。
- *  - 容量上限：超过 maxBytes 时按最早进入回收站的顺序淘汰。
- *  - 线程安全：所有公开方法 synchronized 或通过单线程 executor 串行化。
- *
- * 元数据格式（meta.json）：
- * {
- *   "id": "uuid",
- *   "originalPath": "/storage/emulated/0/...",
- *   "originalName": "photo.jpg",
- *   "size": 123456,
- *   "deletedAt": 1718700000000,
- *   "expiresAt": 1721292000000,
- *   "isDirectory": false
- * }
- *
- * 不引入任何云备份相关功能。
+ * Each entry has exactly one payload, "data". A flushed pending.json records intent
+ * before the move. Only its rename to meta.json commits the entry. Incomplete entries
+ * remain available for non-destructive export and are never eligible for cleanup.
  */
 public final class RecycleBin {
-    /** 默认保留期：30 天。 */
     public static final long DEFAULT_RETENTION_MILLIS = 30L * 24 * 60 * 60 * 1000L;
-    /** 默认容量上限：500MB。 */
     public static final long DEFAULT_MAX_BYTES = 500L * 1024 * 1024;
-    private static final String META_FILE_NAME = "meta.json";
-    private static final String DATA_FILE_NAME = "data";
+    private static final String META = "meta.json";
+    private static final String PENDING = "pending.json";
+    private static final String DATA = "data";
+    private static final int MAX_META_BYTES = 64 * 1024;
 
     public interface OpCallback {
         void onComplete(boolean success, String message);
@@ -59,27 +41,36 @@ public final class RecycleBin {
         void onResult(List<RecycleEntry> entries);
     }
 
+    public static final class CapacityException extends IOException {
+        CapacityException() { super("Recycle bin capacity exceeded"); }
+    }
+
     private final File trashRoot;
+    private final File storageRoot;
     private final long retentionMillis;
     private final long maxBytes;
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
 
     public RecycleBin() {
-        this(PathManager.trashRoot(), DEFAULT_RETENTION_MILLIS, DEFAULT_MAX_BYTES);
+        this(PathManager.trashRoot(), PathManager.appRoot().getParentFile(),
+                DEFAULT_RETENTION_MILLIS, DEFAULT_MAX_BYTES);
     }
 
     public RecycleBin(File trashRoot, long retentionMillis, long maxBytes) {
-        this.trashRoot = trashRoot;
-        this.retentionMillis = retentionMillis;
-        this.maxBytes = maxBytes;
-        if (trashRoot != null && !trashRoot.exists()) {
-            //noinspection ResultOfMethodCallIgnored
-            trashRoot.mkdirs();
-        }
+        this(trashRoot, trashRoot.getAbsoluteFile().getParentFile(), retentionMillis, maxBytes);
     }
 
-    // ============ 数据模型 ============
+    private RecycleBin(File root, File storageRoot, long retentionMillis, long maxBytes) {
+        this.trashRoot = root.getAbsoluteFile();
+        this.storageRoot = storageRoot;
+        this.retentionMillis = retentionMillis;
+        this.maxBytes = maxBytes;
+        if (!root.exists()) root.mkdirs();
+    }
 
+    private enum State { COMMITTED, LEGACY, QUARANTINED, UNVERIFIED_BYTES, INVALID_RESERVATION, READ_ONLY_FOLDER }
+
+    /** The original seven metadata fields stay readable by earlier versions. */
     public static final class RecycleEntry {
         public final String id;
         public final String originalPath;
@@ -88,387 +79,594 @@ public final class RecycleBin {
         public final long deletedAt;
         public final long expiresAt;
         public final boolean isDirectory;
+        public final boolean quarantined;
+        private final State state;
+        private final String revision;
+        private final CheckedFiles.Identity identity;
 
-        public RecycleEntry(String id, String originalPath, String originalName,
-                            long size, long deletedAt, long expiresAt, boolean isDirectory) {
+        private RecycleEntry(String id, File original, long deletedAt, long expiresAt,
+                             CheckedFiles.Identity identity, String revision, State state) {
             this.id = id;
-            this.originalPath = originalPath;
-            this.originalName = originalName;
-            this.size = size;
+            this.originalPath = original == null ? "" : original.getAbsolutePath();
+            this.originalName = original == null ? id : original.getName();
+            this.size = identity.size;
             this.deletedAt = deletedAt;
             this.expiresAt = expiresAt;
-            this.isDirectory = isDirectory;
+            this.isDirectory = identity.directory;
+            this.quarantined = original == null || state == State.READ_ONLY_FOLDER;
+            this.identity = identity;
+            this.revision = revision;
+            this.state = state;
+        }
+
+        public boolean canExport() {
+            return state != State.INVALID_RESERVATION && state != State.UNVERIFIED_BYTES && !canBrowseFolder();
+        }
+
+        public boolean canBrowseFolder() {
+            return state == State.READ_ONLY_FOLDER;
+        }
+
+        public boolean canExportUnverified() {
+            return state == State.UNVERIFIED_BYTES && !isDirectory && size > 0;
+        }
+
+        public boolean hasAutomaticExpiry() {
+            return state == State.COMMITTED;
         }
 
         public boolean isExpired(long now) {
-            return now >= expiresAt;
+            return hasAutomaticExpiry() && now >= expiresAt;
         }
 
-        public File dataFile(File trashRoot) {
-            return new File(new File(trashRoot, id), DATA_FILE_NAME);
-        }
+        public File dataFile(File root) { return new File(new File(root, id), DATA); }
+        public File metaFile(File root) { return new File(new File(root, id), META); }
 
-        public File metaFile(File trashRoot) {
-            return new File(new File(trashRoot, id), META_FILE_NAME);
+        private boolean matches(RecycleEntry current) {
+            return current != null && id.equals(current.id) && revision.equals(current.revision)
+                    && state == current.state && identity.same(current.identity);
         }
     }
 
-    // ============ 公开 API ============
-
-    /** 异步将文件移入回收站。原文件会被删除。 */
     public void moveToTrash(File file, OpCallback callback) {
-        executor.execute(new Runnable() {
-            @Override
-            public void run() {
-                boolean ok;
-                String msg;
-                try {
-                    ok = moveToTrashSync(file);
-                    msg = ok ? "OK" : "FAIL";
-                } catch (Exception e) {
-                    ok = false;
-                    msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+        run(callback, () -> moveToTrashSync(file) ? "OK" : null);
+    }
+
+    public boolean moveToTrashSync(File file) throws IOException {
+        return trashSync(file) != null;
+    }
+
+    /** Returns the exact entry for undo, even when two files have the same name. */
+    public RecycleEntry trashSync(File source) throws IOException {
+        synchronized (LOCK) {
+            if (source == null || !source.exists()) throw new IOException("Source unavailable");
+            if (!trashRoot.isDirectory()) throw new IOException("Trash directory unavailable");
+            if (!validRoot()) throw new IOException("Trash root has a noncanonical path");
+            if (!allowed(source)) throw new IOException("Source outside storage or aliased");
+            if (retentionMillis <= 0) throw new IOException("Invalid retention");
+            if (!CheckedFiles.sameVolume(source, trashRoot)) throw new IOException("Storage volume changed");
+            long used = sizeOf(trashRoot);
+            if (used >= maxBytes || (!source.isDirectory() && source.length() >= maxBytes - used)) {
+                throw new CapacityException();
+            }
+            CheckedFiles.Identity before = CheckedFiles.identify(source);
+            long now = System.currentTimeMillis();
+            long expires = Math.addExact(now, retentionMillis);
+            String id = UUID.randomUUID().toString().replace("-", "");
+            byte[] meta = metadata(id, source, now, expires, before);
+            if (meta.length > MAX_META_BYTES || meta.length > maxBytes - used - before.size
+                    || trashRoot.getUsableSpace() < meta.length + 4096L) {
+                throw new CapacityException();
+            }
+
+            File dir = new File(trashRoot, id);
+            if (!dir.mkdir()) throw new IOException("Cannot create trash entry");
+            File pending = new File(dir, PENDING);
+            File data = new File(dir, DATA);
+            String writtenIntent = null;
+            try {
+                if (!pending.createNewFile()) throw new IOException("Entry already exists");
+                try (FileOutputStream out = new FileOutputStream(pending)) {
+                    out.write(meta);
+                    out.getFD().sync();
                 }
-                final boolean finalOk = ok;
-                final String finalMsg = msg;
-                callback.onComplete(finalOk, finalMsg);
-            }
-        });
-    }
-
-    /** 同步版本：将文件移入回收站。成功后原文件已不存在。 */
-    public synchronized boolean moveToTrashSync(File file) throws IOException {
-        if (file == null || !file.exists()) {
-            throw new IOException("Source file does not exist");
-        }
-        cleanupExpiredSync();
-
-        String id = UUID.randomUUID().toString().replace("-", "");
-        File entryDir = new File(trashRoot, id);
-        if (!entryDir.exists() && !entryDir.mkdirs()) {
-            throw new IOException("Cannot create trash entry dir: " + entryDir.getAbsolutePath());
-        }
-        File dataFile = new File(entryDir, DATA_FILE_NAME);
-        long size = file.isDirectory() ? PathManager.directorySize(file) : file.length();
-        long now = System.currentTimeMillis();
-
-        // 移动文件：优先 rename，失败则复制+删除
-        boolean moved;
-        try {
-            moved = file.renameTo(dataFile);
-        } catch (SecurityException e) {
-            moved = false;
-        }
-        if (!moved) {
-            if (file.isDirectory()) {
-                // 目录跨挂载点 rename 失败时，递归复制后删除原目录
-                copyDirectory(file, dataFile);
-                PathManager.deleteRecursively(file, false);
-            } else {
-                copyFile(file, dataFile);
-                //noinspection ResultOfMethodCallIgnored
-                file.delete();
-            }
-        }
-
-        RecycleEntry entry = new RecycleEntry(
-                id,
-                file.getAbsolutePath(),
-                file.getName(),
-                size,
-                now,
-                now + retentionMillis,
-                file.isDirectory()
-        );
-        writeMeta(entry);
-        enforceCapacitySync();
-        return true;
-    }
-
-    /** 异步恢复：将回收站条目移回原路径。冲突时自动重命名。 */
-    public void restore(String entryId, OpCallback callback) {
-        executor.execute(new Runnable() {
-            @Override
-            public void run() {
-                boolean ok;
-                String msg;
-                try {
-                    File restored = restoreSync(entryId);
-                    ok = true;
-                    msg = restored == null ? "NOT_FOUND" : restored.getAbsolutePath();
-                } catch (Exception e) {
-                    ok = false;
-                    msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                writtenIntent = CheckedFiles.stat(pending);
+                if (!java.util.Arrays.equals(meta, readBytes(pending))
+                        || !before.key.equals(CheckedFiles.stat(source))) {
+                    throw new IOException("Entry or source changed");
                 }
-                callback.onComplete(ok, msg);
+                CheckedFiles.renameNew(source, data);
+                CheckedFiles.Identity after = CheckedFiles.identify(data);
+                if (!after.digest.equals(before.digest) || after.size != before.size
+                        || !pending.renameTo(new File(dir, META))) {
+                    throw new IOException("Entry awaiting recovery");
+                }
+                return new RecycleEntry(id, source, now, expires, after, revision(new File(dir, META), meta), State.COMMITTED);
+            } finally {
+                // Never clean a pre-existing or replaced intent. A crash before rename leaves
+                // the original untouched. A crash after rename leaves data available for inspection.
+                if (writtenIntent != null && !data.exists() && source.exists() && !new File(dir, META).exists()) {
+                    try {
+                        if (java.util.Arrays.equals(meta, readBytes(pending))
+                                && writtenIntent.equals(CheckedFiles.stat(pending)) && pending.delete()) {
+                            dir.delete();
+                        }
+                    } catch (IOException | SecurityException uncertain) {
+                        // Keep an unreadable record in place for later reconciliation.
+                    }
+                }
             }
-        });
+        }
     }
 
-    /** 同步恢复：返回恢复后的目标文件，或 null 表示条目不存在。 */
-    public synchronized File restoreSync(String entryId) throws IOException {
-        RecycleEntry entry = readMeta(entryId);
-        if (entry == null) return null;
-        File entryDir = new File(trashRoot, entryId);
-        File dataFile = new File(entryDir, DATA_FILE_NAME);
-        if (!dataFile.exists()) {
-            throw new IOException("Trash data file missing: " + dataFile.getAbsolutePath());
-        }
+    public void restore(RecycleEntry expected, OpCallback callback) {
+        run(callback, () -> restoreExpectedSync(expected).getAbsolutePath());
+    }
 
-        File original = new File(entry.originalPath);
-        File target = original;
-        // 处理冲突：原路径已存在同名文件时，添加 (1)、(2) 后缀
-        if (target.exists()) {
-            target = uniqueTarget(original);
+    public File restoreSync(String id) throws IOException {
+        synchronized (LOCK) {
+            RecycleEntry entry = inspect(id, false);
+            return entry == null ? null : restoreLocked(entry);
         }
+    }
+
+    public File restoreExpectedSync(RecycleEntry expected) throws IOException {
+        synchronized (LOCK) {
+            if (expected == null || !expected.matches(inspect(expected.id, false))) {
+                throw new IOException("Entry changed");
+            }
+            return restoreLocked(expected);
+        }
+    }
+
+    private File restoreLocked(RecycleEntry entry) throws IOException {
+        if (entry.quarantined) throw new IOException("Use export to preserve this entry");
+        File target = new File(entry.originalPath);
         File parent = target.getParentFile();
-        if (parent != null && !parent.exists() && !parent.mkdirs()) {
-            throw new IOException("Cannot recreate original parent dir: " + parent.getAbsolutePath());
+        if (!allowed(target) || target.exists() || parent == null
+                || (!parent.isDirectory() && !parent.mkdirs())) {
+            throw new IOException("Restore destination unavailable");
         }
-
-        boolean moved;
-        try {
-            moved = dataFile.renameTo(target);
-        } catch (SecurityException e) {
-            moved = false;
-        }
-        if (!moved) {
-            if (entry.isDirectory) {
-                copyDirectory(dataFile, target);
-                PathManager.deleteRecursively(dataFile, false);
-            } else {
-                copyFile(dataFile, target);
-                //noinspection ResultOfMethodCallIgnored
-                dataFile.delete();
-            }
-        }
-        // 清理条目目录
-        PathManager.deleteRecursively(entryDir, false);
+        CheckedFiles.renameNew(entry.dataFile(trashRoot), target);
+        removeIndex(entry);
         return target;
     }
 
-    /**
-     * 文件管理 V2：按原始文件名同步恢复最近一条匹配条目。
-     * 用于 Snackbar 撤销场景。返回恢复后的目标文件，或 null 表示未找到。
-     */
-    public synchronized File restoreByNameSync(String originalName) throws IOException {
-        if (originalName == null) return null;
-        List<RecycleEntry> entries = listSync();
-        for (RecycleEntry entry : entries) {
-            if (originalName.equals(entry.originalName)) {
-                return restoreSync(entry.id);
-            }
-        }
-        return null;
-    }
-
-    /** 异步彻底删除：从回收站物理删除条目。 */
-    public void permanentDelete(String entryId, OpCallback callback) {
-        executor.execute(new Runnable() {
-            @Override
-            public void run() {
-                File entryDir = new File(trashRoot, entryId);
-                boolean ok = PathManager.deleteRecursively(entryDir, false);
-                callback.onComplete(ok, ok ? "OK" : "FAIL");
-            }
-        });
-    }
-
-    /** 同步彻底删除（真删，不保留隐藏副本）。 */
-    public synchronized boolean permanentDeleteSync(String entryId) {
-        File entryDir = new File(trashRoot, entryId);
-        return PathManager.deleteRecursively(entryDir, false);
-    }
-
-    /** 异步清空回收站。 */
-    public void emptyAll(OpCallback callback) {
-        executor.execute(new Runnable() {
-            @Override
-            public void run() {
-                boolean ok = PathManager.deleteRecursively(trashRoot, true);
-                if (ok && trashRoot != null) {
-                    //noinspection ResultOfMethodCallIgnored
-                    trashRoot.mkdirs();
+    /** Compatibility helper. UI undo always supplies a complete entry snapshot. */
+    @Deprecated
+    public File restoreByNameSync(String originalName) throws IOException {
+        synchronized (LOCK) {
+            for (RecycleEntry entry : listSync()) {
+                if (!entry.quarantined && entry.originalName.equals(originalName)) {
+                    return restoreLocked(entry);
                 }
-                callback.onComplete(ok, ok ? "OK" : "FAIL");
             }
-        });
-    }
-
-    /** 异步列出回收站所有条目（自动清理已过期项）。 */
-    public void list(ListCallback callback) {
-        executor.execute(new Runnable() {
-            @Override
-            public void run() {
-                callback.onResult(listSync());
-            }
-        });
-    }
-
-    /** 同步列出回收站所有条目。 */
-    public synchronized List<RecycleEntry> listSync() {
-        cleanupExpiredSync();
-        if (trashRoot == null || !trashRoot.exists()) {
-            return Collections.emptyList();
-        }
-        File[] children = trashRoot.listFiles();
-        if (children == null) return Collections.emptyList();
-        List<RecycleEntry> result = new ArrayList<>();
-        for (File dir : children) {
-            if (!dir.isDirectory()) continue;
-            RecycleEntry entry = readMeta(dir.getName());
-            if (entry != null) {
-                result.add(entry);
-            }
-        }
-        // 按删除时间倒序（最近删除的在前）
-        Collections.sort(result, new java.util.Comparator<RecycleEntry>() {
-            @Override
-            public int compare(RecycleEntry a, RecycleEntry b) {
-                return Long.compare(b.deletedAt, a.deletedAt);
-            }
-        });
-        return result;
-    }
-
-    /** 同步清理所有已过期条目。返回清理掉的条目数。 */
-    public synchronized int cleanupExpiredSync() {
-        if (trashRoot == null || !trashRoot.exists()) return 0;
-        File[] children = trashRoot.listFiles();
-        if (children == null) return 0;
-        long now = System.currentTimeMillis();
-        int cleaned = 0;
-        for (File dir : children) {
-            if (!dir.isDirectory()) continue;
-            RecycleEntry entry = readMeta(dir.getName());
-            if (entry == null || entry.isExpired(now)) {
-                if (PathManager.deleteRecursively(dir, false)) cleaned++;
-            }
-        }
-        return cleaned;
-    }
-
-    /** 异步清理过期条目。 */
-    public void cleanupExpired(OpCallback callback) {
-        executor.execute(new Runnable() {
-            @Override
-            public void run() {
-                int n = cleanupExpiredSync();
-                callback.onComplete(true, String.valueOf(n));
-            }
-        });
-    }
-
-    /** 计算回收站当前占用字节数。 */
-    public synchronized long usageBytes() {
-        return PathManager.directorySize(trashRoot);
-    }
-
-    public void shutdown() {
-        executor.shutdownNow();
-    }
-
-    // ============ 内部实现 ============
-
-    private void enforceCapacitySync() {
-        long usage = usageBytes();
-        if (usage <= maxBytes) return;
-        // 按删除时间正序（最早进入的先淘汰）
-        List<RecycleEntry> all = listSync();
-        Collections.sort(all, new java.util.Comparator<RecycleEntry>() {
-            @Override
-            public int compare(RecycleEntry a, RecycleEntry b) {
-                return Long.compare(a.deletedAt, b.deletedAt);
-            }
-        });
-        for (RecycleEntry entry : all) {
-            if (usage <= maxBytes) break;
-            File entryDir = new File(trashRoot, entry.id);
-            long entrySize = PathManager.directorySize(entryDir);
-            if (PathManager.deleteRecursively(entryDir, false)) {
-                usage -= entrySize;
-            }
-        }
-    }
-
-    private void writeMeta(RecycleEntry entry) throws IOException {
-        File entryDir = new File(trashRoot, entry.id);
-        File metaFile = new File(entryDir, META_FILE_NAME);
-        JSONObject json = new JSONObject();
-        try {
-            json.put("id", entry.id);
-            json.put("originalPath", entry.originalPath);
-            json.put("originalName", entry.originalName);
-            json.put("size", entry.size);
-            json.put("deletedAt", entry.deletedAt);
-            json.put("expiresAt", entry.expiresAt);
-            json.put("isDirectory", entry.isDirectory);
-        } catch (JSONException e) {
-            throw new IOException("Cannot serialize meta: " + e.getMessage(), e);
-        }
-        try (FileOutputStream fos = new FileOutputStream(metaFile)) {
-            fos.write(json.toString().getBytes("UTF-8"));
-        }
-    }
-
-    private RecycleEntry readMeta(String entryId) {
-        File entryDir = new File(trashRoot, entryId);
-        File metaFile = new File(entryDir, META_FILE_NAME);
-        if (!metaFile.exists()) return null;
-        try (FileInputStream fis = new FileInputStream(metaFile)) {
-            byte[] buf = new byte[(int) metaFile.length()];
-            int read = fis.read(buf);
-            if (read <= 0) return null;
-            JSONObject json = new JSONObject(new String(buf, 0, read, "UTF-8"));
-            return new RecycleEntry(
-                    json.optString("id", entryId),
-                    json.optString("originalPath", ""),
-                    json.optString("originalName", ""),
-                    json.optLong("size", 0L),
-                    json.optLong("deletedAt", 0L),
-                    json.optLong("expiresAt", 0L),
-                    json.optBoolean("isDirectory", false)
-            );
-        } catch (IOException | JSONException e) {
             return null;
         }
     }
 
-    private static File uniqueTarget(File original) {
-        String name = original.getName();
-        int dot = name.lastIndexOf('.');
-        String base = dot > 0 ? name.substring(0, dot) : name;
-        String ext = dot > 0 ? name.substring(dot) : "";
-        File parent = original.getParentFile();
-        int counter = 1;
-        File candidate;
-        do {
-            candidate = new File(parent, String.format(Locale.US, "%s(%d)%s", base, counter, ext));
-            counter++;
-        } while (candidate.exists());
-        return candidate;
+    public void export(RecycleEntry expected, OpCallback callback) {
+        run(callback, () -> exportSync(expected, PathManager.recoveredRoot()).getAbsolutePath());
     }
 
-    private static void copyFile(File src, File dst) throws IOException {
-        try (FileChannel in = new FileInputStream(src).getChannel();
-             FileChannel out = new FileOutputStream(dst).getChannel()) {
-            in.transferTo(0L, in.size(), out);
-        }
+    public File exportSync(RecycleEntry expected, File destination) throws IOException {
+        return exportCopy(expected, destination, false);
     }
 
-    private static void copyDirectory(File src, File dst) throws IOException {
-        if (!dst.exists() && !dst.mkdirs()) {
-            throw new IOException("Cannot create target dir: " + dst.getAbsolutePath());
-        }
-        File[] children = src.listFiles();
-        if (children == null) return;
-        for (File child : children) {
-            File target = new File(dst, child.getName());
-            if (child.isDirectory()) {
-                copyDirectory(child, target);
-            } else {
-                copyFile(child, target);
+    /** Only called after the user accepts the warning that these bytes may be incomplete. */
+    public void exportUnverified(RecycleEntry expected, OpCallback callback) {
+        run(callback, () -> exportUnverifiedSync(expected, PathManager.recoveredRoot()).getAbsolutePath());
+    }
+
+    File exportUnverifiedSync(RecycleEntry expected, File destination) throws IOException {
+        return exportCopy(expected, destination, true);
+    }
+
+    private File exportCopy(RecycleEntry expected, File destination, boolean unverified) throws IOException {
+        synchronized (LOCK) {
+            if (expected == null || !(unverified ? expected.canExportUnverified() : expected.canExport())
+                    || !expected.matches(inspect(expected.id, false))) {
+                throw new IOException("Entry changed");
             }
+            String name = unverified ? "unverified-" + expected.id + ".bin"
+                    : expected.quarantined ? "recovered-" + expected.id : expected.originalName;
+            File target = new File(destination, name);
+            for (int i = 1; target.exists(); i++) target = new File(destination, i + "-" + name);
+            if (!allowed(target)) throw new IOException("Destination unavailable");
+            if (expected.isDirectory) {
+                if (!target.mkdir()) throw new IOException("Cannot export folder");
+            } else {
+                CheckedFiles.copyNew(expected.dataFile(trashRoot), target, expected.identity);
+            }
+            return target;
+        }
+    }
+
+    /** Opaque nodes from the directory currently being browsed. No caller-supplied paths. */
+    public static final class FolderFile {
+        public final String name;
+        public final boolean directory;
+        public final long size;
+        private final File file;
+        private final String key;
+        private final CheckedFiles.Identity reviewed;
+
+        private FolderFile(File file, String key, CheckedFiles.Identity reviewed) {
+            this.file = file;
+            this.name = file.getName();
+            this.directory = file.isDirectory();
+            this.size = file.length();
+            this.key = key;
+            this.reviewed = reviewed;
+        }
+    }
+
+    public interface FolderCallback {
+        void onResult(List<FolderFile> files);
+    }
+
+    public void browseFolder(RecycleEntry entry, FolderFile parent, FolderCallback callback) {
+        executor.execute(() -> {
+            List<FolderFile> files;
+            try {
+                files = folderFilesSync(entry, parent);
+            } catch (IOException | SecurityException changed) {
+                files = Collections.emptyList();
+            }
+            callback.onResult(files);
+        });
+    }
+
+    public void reviewFolderFile(RecycleEntry entry, FolderFile item, FolderCallback callback) {
+        executor.execute(() -> {
+            List<FolderFile> files;
+            try {
+                files = Collections.singletonList(reviewFolderFileSync(entry, item));
+            } catch (IOException | SecurityException changed) {
+                files = Collections.emptyList();
+            }
+            callback.onResult(files);
+        });
+    }
+
+    private File checkedFolderPath(RecycleEntry entry, FolderFile node) throws IOException {
+        if (entry == null || !entry.canBrowseFolder() || !entry.matches(inspect(entry.id, false))) {
+            throw new IOException("Folder no longer available");
+        }
+        File data = entry.dataFile(trashRoot);
+        if (node == null) return data;
+        verifyChild(data, node.file);
+        if (!node.key.equals(CheckedFiles.stat(node.file))) throw new IOException("Selection changed");
+        return node.file;
+    }
+
+    private static void verifyChild(File data, File file) throws IOException {
+        if (!file.getPath().startsWith(data.getPath() + File.separator)
+                || !file.equals(file.getCanonicalFile())) throw new IOException("Invalid child");
+        File parent = file.getParentFile();
+        while (parent != null && !parent.equals(data)) {
+            CheckedFiles.readOnlyDirectory(parent);
+            parent = parent.getParentFile();
+        }
+        if (parent == null) throw new IOException("Invalid directory");
+        CheckedFiles.stat(file);
+    }
+
+    List<FolderFile> folderFilesSync(RecycleEntry entry, FolderFile parent) throws IOException {
+        synchronized (LOCK) {
+            File dir = checkedFolderPath(entry, parent);
+            CheckedFiles.readOnlyDirectory(dir);
+            File[] children = dir.listFiles();
+            if (children == null) throw new IOException("Folder unreadable");
+            List<FolderFile> rows = new ArrayList<>();
+            for (File child : children) {
+                try {
+                    verifyChild(entry.dataFile(trashRoot), child);
+                    rows.add(new FolderFile(child, CheckedFiles.stat(child), null));
+                } catch (IOException | SecurityException ignored) {
+                    // Do not follow links or offer inaccessible objects for export.
+                }
+            }
+            return rows;
+        }
+    }
+
+    FolderFile reviewFolderFileSync(RecycleEntry entry, FolderFile item) throws IOException {
+        File file;
+        synchronized (LOCK) {
+            file = checkedFolderPath(entry, item);
+            if (!file.isFile()) throw new IOException("Choose one file");
+        }
+        // Read only the selected payload. Long reads do not hold the shared mutation lock.
+        CheckedFiles.Identity identity = CheckedFiles.identify(file);
+        synchronized (LOCK) {
+            checkedFolderPath(entry, item);
+            if (!item.key.equals(identity.key)) throw new IOException("Selection changed");
+            return new FolderFile(file, item.key, identity);
+        }
+    }
+
+    public void exportFolderFile(RecycleEntry entry, FolderFile item, OpCallback callback) {
+        run(callback, () -> exportFolderFileSync(entry, item, PathManager.recoveredRoot()).getAbsolutePath());
+    }
+
+    File exportFolderFileSync(RecycleEntry entry, FolderFile item, File destination) throws IOException {
+        synchronized (LOCK) {
+            if (item == null || item.reviewed == null || item.directory || !destination.isDirectory()) {
+                throw new IOException("Review required");
+            }
+            File source = checkedFolderPath(entry, item);
+            File target = new File(destination, item.name);
+            for (int i = 1; target.exists(); i++) target = new File(destination, i + "-" + item.name);
+            if (!allowed(target)) throw new IOException("Invalid destination");
+            CheckedFiles.copyNew(source, target, item.reviewed);
+            return target;
+        }
+    }
+
+    public void permanentDelete(RecycleEntry expected, OpCallback callback) {
+        emptyConfirmed(Collections.singletonList(expected), callback);
+    }
+
+    public boolean permanentDeleteSync(String id) {
+        synchronized (LOCK) {
+            RecycleEntry current = inspect(id, false);
+            return current != null && !current.quarantined && removePayload(current);
+        }
+    }
+
+    public void emptyConfirmed(List<RecycleEntry> confirmed, OpCallback callback) {
+        List<RecycleEntry> snapshot = new ArrayList<>(confirmed);
+        run(callback, () -> emptyConfirmedSync(snapshot) == snapshot.size() ? "OK" : null);
+    }
+
+    /** Never enumerate the root at execution time to decide what the user confirmed. */
+    public int emptyConfirmedSync(List<RecycleEntry> confirmed) {
+        synchronized (LOCK) {
+            int deleted = 0;
+            for (RecycleEntry entry : confirmed) {
+                if (entry != null && !entry.quarantined && entry.matches(inspect(entry.id, false))
+                        && removePayload(entry)) {
+                    deleted++;
+                }
+            }
+            return deleted;
+        }
+    }
+
+    private boolean removePayload(RecycleEntry entry) {
+        // No recursive removal. Even an unexpected child in an empty folder blocks deletion.
+        if (entry.quarantined || !entry.dataFile(trashRoot).delete()) return false;
+        removeIndex(entry);
+        return true;
+    }
+
+    private void removeIndex(RecycleEntry entry) {
+        File meta = entry.metaFile(trashRoot);
+        if (meta.delete()) meta.getParentFile().delete();
+    }
+
+    public void list(ListCallback callback) {
+        executor.execute(() -> callback.onResult(listSync()));
+    }
+
+    public List<RecycleEntry> listSync() {
+        synchronized (LOCK) {
+            List<RecycleEntry> result = new ArrayList<>();
+            for (File child : children()) {
+                RecycleEntry entry = inspect(child.getName(), false);
+                if (entry != null) result.add(entry);
+            }
+            result.sort((a, b) -> Long.compare(b.deletedAt, a.deletedAt));
+            return result;
+        }
+    }
+
+    public int cleanupExpiredSync() {
+        synchronized (LOCK) {
+            int count = 0;
+            for (File child : children()) {
+                RecycleEntry expired = inspect(child.getName(), true);
+                if (expired != null && expired.isExpired(System.currentTimeMillis())
+                        && removePayload(expired)) count++;
+            }
+            return count;
+        }
+    }
+
+    public void cleanupExpired(OpCallback callback) {
+        run(callback, () -> String.valueOf(cleanupExpiredSync()));
+    }
+
+    private interface Operation {
+        String execute() throws IOException;
+    }
+
+    private void run(OpCallback callback, Operation operation) {
+        executor.execute(() -> {
+            String result;
+            try {
+                result = operation.execute();
+            } catch (IOException | SecurityException e) {
+                result = null;
+            }
+            callback.onComplete(result != null, result == null ? "FAIL" : result);
+        });
+    }
+
+    public void shutdown() {
+        executor.shutdown();
+    }
+
+    public long usageBytes() {
+        synchronized (LOCK) {
+            try {
+                return sizeOf(trashRoot);
+            } catch (IOException | SecurityException e) {
+                return Long.MAX_VALUE;
+            }
+        }
+    }
+
+    private File[] children() {
+        try {
+            File[] entries = validRoot() ? trashRoot.listFiles() : null;
+            return entries == null ? new File[0] : entries;
+        } catch (IOException | SecurityException ignored) {
+            return new File[0];
+        }
+    }
+
+    private boolean validRoot() throws IOException {
+        return trashRoot.isDirectory() && trashRoot.equals(trashRoot.getCanonicalFile());
+    }
+
+    boolean allowed(File file) throws IOException {
+        File canonical = file.getCanonicalFile();
+        if (!canonical.equals(file.getAbsoluteFile()) || storageRoot == null) return false;
+        String path = canonical.getPath();
+        String bin = trashRoot.getCanonicalPath();
+        return path.startsWith(storageRoot.getCanonicalPath() + File.separator)
+                && !path.equals(bin) && !path.startsWith(bin + File.separator)
+                && !bin.startsWith(path + File.separator);
+    }
+
+    private static long sizeOf(File file) throws IOException {
+        return sizeOf(file, 0);
+    }
+
+    private static long sizeOf(File file, int depth) throws IOException {
+        if (depth > 64) throw new IOException("Cannot safely measure deeply nested folders");
+        CheckedFiles.stat(file);
+        if (!file.isDirectory()) return file.length();
+        File[] children = file.listFiles();
+        if (children == null) throw new IOException("Cannot measure trash contents");
+        long total = 0;
+        for (File child : children) {
+            long size = sizeOf(child, depth + 1);
+            if (size > Long.MAX_VALUE - total) throw new IOException("Trash too large");
+            total += size;
+        }
+        return total;
+    }
+
+    private static String signature(String id, File original, long deleted, long expires,
+                                    boolean dir, long size, String digest) {
+        String value = id + "/" + deleted + "/" + expires + "/" + dir + "/" + size + "/"
+                + digest + "/" + original.getAbsolutePath();
+        return CheckedFiles.checksum(value.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static byte[] metadata(String id, File source, long now, long expires,
+                                   CheckedFiles.Identity identity) throws IOException {
+        try {
+            JSONObject json = new JSONObject();
+            json.put("id", id);
+            json.put("originalPath", source.getAbsolutePath());
+            json.put("originalName", source.getName());
+            json.put("size", identity.size);
+            json.put("deletedAt", now);
+            json.put("expiresAt", expires);
+            json.put("isDirectory", identity.directory);
+            json.put("sha256", identity.digest);
+            json.put("entryChecksum", signature(id, source, now, expires, identity.directory,
+                    identity.size, identity.digest));
+            return json.toString().getBytes(StandardCharsets.UTF_8);
+        } catch (JSONException e) {
+            throw new IOException("Cannot record trash operation", e);
+        }
+    }
+
+    private static byte[] readBytes(File file) throws IOException {
+        CheckedFiles.stat(file);
+        long length = file.length();
+        if (!file.isFile() || length <= 0 || length > MAX_META_BYTES) throw new IOException("Invalid index size");
+        byte[] bytes = new byte[(int) length];
+        try (DataInputStream in = new DataInputStream(new FileInputStream(file))) {
+            in.readFully(bytes);
+            if (in.read() != -1) throw new IOException("Index changed");
+        }
+        return bytes;
+    }
+
+    private static String revision(File index, byte[] bytes) throws IOException {
+        return CheckedFiles.stat(index) + "/" + CheckedFiles.checksum(bytes);
+    }
+
+    /** Expiry checks avoid reading payloads of live entries during startup. */
+    private RecycleEntry inspect(String id, boolean onlyExpired) {
+        if (id == null || id.isEmpty() || ".".equals(id) || "..".equals(id)
+                || !new File(id).getName().equals(id)) return null;
+        File dir = new File(trashRoot, id);
+        File data = new File(dir, DATA);
+        try {
+            if (!validRoot() || !dir.equals(dir.getCanonicalFile()) || !data.exists()) return null;
+            CheckedFiles.stat(dir);
+            boolean pending = new File(dir, PENDING).exists();
+            if (pending && onlyExpired) return null;
+            if (data.isDirectory()) {
+                CheckedFiles.Identity root = CheckedFiles.readOnlyDirectory(data);
+                String[] names = data.list();
+                if (names == null || names.length > 0) {
+                    if (onlyExpired) return null;
+                    File display = null;
+                    try {
+                        File index = new File(dir, pending ? PENDING : META);
+                        JSONObject json = new JSONObject(new String(readBytes(index), StandardCharsets.UTF_8));
+                        File path = new File(json.getString("originalPath"));
+                        if (json.getBoolean("isDirectory") && id.equals(json.getString("id"))
+                                && path.getName().equals(json.getString("originalName")) && allowed(path)) {
+                            display = path;
+                        }
+                    } catch (IOException | JSONException | SecurityException ignored) {
+                        // Index is optional. It grants no access to external paths.
+                    }
+                    return new RecycleEntry(id, display, 0, 0, root, "folder", State.READ_ONLY_FOLDER);
+                }
+            }
+            try {
+                File index = new File(dir, pending ? PENDING : META);
+                byte[] bytes = readBytes(index);
+                JSONObject json = new JSONObject(new String(bytes, StandardCharsets.UTF_8));
+                File source = new File(json.getString("originalPath"));
+                long deleted = json.getLong("deletedAt");
+                long expires = json.getLong("expiresAt");
+                long size = json.getLong("size");
+                boolean directory = json.getBoolean("isDirectory");
+                boolean legacy = !json.has("entryChecksum") && !json.has("sha256");
+                if (onlyExpired && (legacy || expires > System.currentTimeMillis())) return null;
+                if (!id.equals(json.getString("id")) || !source.isAbsolute() || !allowed(source)
+                        || !source.getName().equals(json.getString("originalName"))
+                        || deleted <= 0 || expires <= deleted) throw new IOException("Invalid index");
+                String version = revision(index, bytes);
+                CheckedFiles.Identity actual = CheckedFiles.identify(data);
+                if (directory != actual.directory || size != actual.size || (!legacy &&
+                        (!actual.digest.equals(json.getString("sha256"))
+                        || !signature(id, source, deleted, expires, directory, size, actual.digest)
+                        .equals(json.getString("entryChecksum"))))) throw new IOException("Entry changed");
+                if (pending) {
+                    // Android reserves an empty name before rename. A reservation is not a copy.
+                    // Any zero-length pending object could still be that reservation.
+                    if (actual.size == 0 || legacy) {
+                        State state = actual.size == 0 ? State.INVALID_RESERVATION : State.UNVERIFIED_BYTES;
+                        return new RecycleEntry(id, null, 0, 0, actual, version, state);
+                    }
+                    return new RecycleEntry(id, null, 0, 0, actual, version, State.QUARANTINED);
+                }
+                return new RecycleEntry(id, source, deleted, expires, actual, version,
+                        legacy ? State.LEGACY : State.COMMITTED);
+            } catch (IOException | JSONException | SecurityException broken) {
+                if (onlyExpired) return null;
+                CheckedFiles.Identity actual = CheckedFiles.identify(data);
+                // Preserve the only readable payload even if its intent record was torn.
+                // A nonempty, unverified object requires a distinct export confirmation.
+                State state = actual.size == 0 ? State.INVALID_RESERVATION
+                        : pending ? State.UNVERIFIED_BYTES : State.QUARANTINED;
+                return new RecycleEntry(id, null, 0, 0, actual, "quarantine", state);
+            }
+        } catch (IOException | SecurityException inaccessible) {
+            // A non-readable or unsupported object stays on disk untouched.
+            return null;
         }
     }
 }

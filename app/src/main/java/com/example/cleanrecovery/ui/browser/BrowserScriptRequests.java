@@ -52,7 +52,7 @@ public final class BrowserScriptRequests {
         if(pending.putIfAbsent(callback,job)!=null)return false;
         workers.execute(() -> {
             try {
-                JSONObject response=BrowserScriptHttp.request(new JSONObject(details), BrowserScriptHttp.currentProxy(), connection -> {
+                JSONObject response=BrowserScriptHttp.request(new JSONObject(details), connection -> {
                     job.connection=connection;
                     if(job.finished.get()) {connection.disconnect();throw new java.util.concurrent.CancellationException();}
                 }, (event,state) -> {if(!job.finished.get())dispatch(job,event,state);});

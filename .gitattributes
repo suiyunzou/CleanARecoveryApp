@@ -1,3 +1,6 @@
 /.githooks/* text eol=lf
 /.github/workflows/*.yml text eol=lf
 /gradlew text eol=lf
+/app/src/mediaTools/*.sh text eol=lf
+/app/src/mediaTools/SHA256SUMS text eol=lf
+/app/src/mediaTools/jniLibs/**/*.so binary

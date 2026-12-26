@@ -21,7 +21,7 @@ import java.util.List;
 public final class BrowserDatabaseHelper extends SQLiteOpenHelper {
 
     private static final String DB_NAME = "via_browser.db";
-    private static final int DB_VERSION = 6;
+    private static final int DB_VERSION = 7;
 
     public static final String TABLE_BOOKMARKS = "bookmarks";
     public static final String TABLE_HISTORY = "history";
@@ -54,6 +54,7 @@ public final class BrowserDatabaseHelper extends SQLiteOpenHelper {
                 + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
                 + "name TEXT NOT NULL UNIQUE,"
                 + "parent TEXT NOT NULL DEFAULT '',"
+                + "display_name TEXT,"
                 + "add_time INTEGER NOT NULL)");
         db.execSQL("CREATE TABLE " + TABLE_HISTORY + " ("
                 + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -119,20 +120,29 @@ public final class BrowserDatabaseHelper extends SQLiteOpenHelper {
                     + "add_time INTEGER NOT NULL)");
         }
         if (oldV < 6) db.execSQL("ALTER TABLE " + TABLE_FOLDERS + " ADD COLUMN parent TEXT NOT NULL DEFAULT ''");
+        if (oldV < 7) db.execSQL("ALTER TABLE " + TABLE_FOLDERS + " ADD COLUMN display_name TEXT");
     }
 
     // ===== 快捷链接（主页九宫格） =====
 
     public boolean addQuickLink(String title, String url) {
+        return insertLink(title, url, TABLE_QUICKLINKS, SQLiteDatabase.CONFLICT_REPLACE);
+    }
+
+    /** An add on the start page must never move an existing bookmark out of its folder. */
+    public boolean addHomeEntry(String title, String url, boolean bookmark) {
+        return insertLink(title, url, bookmark ? TABLE_BOOKMARKS : TABLE_QUICKLINKS,
+                SQLiteDatabase.CONFLICT_IGNORE);
+    }
+
+    private boolean insertLink(String title, String url, String table, int conflict) {
         if (url == null || url.isEmpty()) return false;
-        SQLiteDatabase db = getWritableDatabase();
         ContentValues cv = new ContentValues();
         cv.put("title", title == null || title.isEmpty() ? url : title);
         cv.put("url", url);
         cv.put("add_time", System.currentTimeMillis());
         try {
-            return db.insertWithOnConflict(TABLE_QUICKLINKS, null, cv,
-                    SQLiteDatabase.CONFLICT_REPLACE) > 0;
+            return getWritableDatabase().insertWithOnConflict(table, null, cv, conflict) > 0;
         } catch (Exception e) {
             return false;
         }
@@ -234,13 +244,73 @@ public final class BrowserDatabaseHelper extends SQLiteOpenHelper {
     }
 
     public boolean addFolder(String name) {
-        if (name == null || name.trim().isEmpty()) return false;
+        return createFolder(name, "") != null;
+    }
+
+    /** Legacy storage keys remain valid. Only same-name folders need a distinct ID-based key. */
+    public String createFolder(String title, String parent) {
+        if (title == null || title.trim().isEmpty() || "根目录".equals(title.trim())) return null;
+        title = title.trim();
+        String target = parent == null || "根目录".equals(parent) ? "" : parent;
         SQLiteDatabase database = getWritableDatabase();
-        ContentValues cv = new ContentValues();
-        cv.put("name", name.trim());
-        cv.put("add_time", System.currentTimeMillis());
-        return database.insertWithOnConflict(TABLE_FOLDERS, null, cv,
-                SQLiteDatabase.CONFLICT_IGNORE) != -1;
+        database.beginTransaction();
+        try {
+            if (!target.isEmpty() && !hasFolderKey(target)) return null;
+            if (folderKey(title, target) != null) return null;
+            boolean collision = hasFolderKey(title);
+            ContentValues values = new ContentValues();
+            values.put("parent", target);
+            values.put("name", collision ? java.util.UUID.randomUUID().toString() : title);
+            values.put("display_name", title);
+            values.put("add_time", System.currentTimeMillis());
+            long id = database.insertOrThrow(TABLE_FOLDERS, null, values);
+            String key = title;
+            if (collision) {
+                key = title + " · " + id;
+                while (hasFolderKey(key)) key += "_";
+                values.clear();
+                values.put("name", key);
+                if (database.update(TABLE_FOLDERS, values, "id=?", new String[]{Long.toString(id)}) != 1)
+                    throw new IllegalStateException("创建书签目录失败");
+            }
+            database.setTransactionSuccessful();
+            return key;
+        } finally {
+            database.endTransaction();
+        }
+    }
+
+    private boolean hasFolderKey(String key) {
+        try (Cursor row = getReadableDatabase().query(TABLE_FOLDERS, new String[]{"id"},
+                "name=?", new String[]{key}, null, null, null)) {
+            return row.moveToFirst();
+        }
+    }
+
+    String folderKey(String title, String parent) {
+        try (Cursor row = getReadableDatabase().query(TABLE_FOLDERS, new String[]{"name"},
+                "parent=? AND COALESCE(display_name,name)=?", new String[]{parent, title}, null, null, null)) {
+            return row.moveToFirst() ? row.getString(0) : null;
+        }
+    }
+
+    public String folderTitle(String key) {
+        if (key == null || key.isEmpty() || "根目录".equals(key)) return "根目录";
+        try (Cursor row = getReadableDatabase().query(TABLE_FOLDERS, new String[]{"COALESCE(display_name,name)"},
+                "name=?", new String[]{key}, null, null, null)) {
+            return row.moveToFirst() ? row.getString(0) : key;
+        }
+    }
+
+    public String folderPath(String key) {
+        if (key == null || key.isEmpty() || "根目录".equals(key)) return "根目录";
+        java.util.Set<String> visited = new java.util.HashSet<>();
+        String path = "";
+        while (!key.isEmpty() && visited.add(key)) {
+            path = folderTitle(key) + (path.isEmpty() ? "" : " / " + path);
+            key = folderParent(key);
+        }
+        return path;
     }
 
     public String folderParent(String name) {
@@ -259,9 +329,36 @@ public final class BrowserDatabaseHelper extends SQLiteOpenHelper {
         return false;
     }
 
+    /** A failed folder move must not leave part of the selected tree at the new location. */
+    public boolean moveSelection(java.util.Set<String> selected, String folder, boolean create) {
+        if (selected.isEmpty() || folder == null) return false;
+        SQLiteDatabase database = getWritableDatabase();
+        database.beginTransaction();
+        try {
+            String target = create ? createFolder(folder, "") : folder;
+            if (target == null || (!"根目录".equals(target) && !hasFolderKey(target))) return false;
+            ContentValues values = new ContentValues();
+            values.put("folder", target);
+            for (String key : selected) {
+                if (key.startsWith("b:")) {
+                    if (database.update(TABLE_BOOKMARKS, values, "id=?", new String[]{key.substring(2)}) != 1)
+                        return false;
+                } else if (key.startsWith("f:")) {
+                    if (!moveFolder(key.substring(2), target)) return false;
+                } else return false;
+            }
+            database.setTransactionSuccessful();
+            return true;
+        } finally {
+            database.endTransaction();
+        }
+    }
+
     public boolean moveFolder(String name, String parent) {
         String target = parent == null || parent.equals("根目录") ? "" : parent;
-        if (isFolderWithin(target, name) || (!target.isEmpty() && !listFolders().contains(target))) return false;
+        if (isFolderWithin(target, name) || (!target.isEmpty() && !hasFolderKey(target))) return false;
+        String conflict = folderKey(folderTitle(name), target);
+        if (conflict != null && !conflict.equals(name)) return false;
         ContentValues values = new ContentValues();
         values.put("parent", target);
         return getWritableDatabase().update(TABLE_FOLDERS, values, "name=?", new String[]{name}) > 0;
@@ -282,11 +379,13 @@ public final class BrowserDatabaseHelper extends SQLiteOpenHelper {
     public boolean renameFolder(String oldName, String newName) {
         if (oldName == null || newName == null) return false;
         String nn = newName.trim();
-        if (nn.isEmpty() || nn.equals(oldName)) return false;
+        if (nn.isEmpty() || "根目录".equals(nn) || nn.equals(oldName)
+                || folderKey(nn, folderParent(oldName)) != null) return false;
         try {
             SQLiteDatabase database = getWritableDatabase();
             ContentValues cv = new ContentValues();
             cv.put("name", nn);
+            cv.put("display_name", nn);
             boolean ok = database.update(TABLE_FOLDERS, cv, "name=?",
                     new String[]{oldName}) > 0;
             if (ok) {
@@ -369,6 +468,53 @@ public final class BrowserDatabaseHelper extends SQLiteOpenHelper {
         } finally {
             c.close();
         }
+    }
+
+    public List<Entry> suggestions(String table, String input) {
+        boolean history = TABLE_HISTORY.equals(table);
+        boolean bookmarks = TABLE_BOOKMARKS.equals(table);
+        if (!history && !bookmarks && !TABLE_QUICKLINKS.equals(table))
+            throw new IllegalArgumentException("Unknown browser source");
+        if (input == null || input.trim().isEmpty()) return java.util.Collections.emptyList();
+        String needle = input.trim().toLowerCase(java.util.Locale.ROOT);
+        String order = history ? "visit_time DESC,id DESC" : bookmarks ? "add_time DESC,id DESC" : "add_time,id";
+        List<Entry> result = new ArrayList<>();
+        try (Cursor rows = getReadableDatabase().query(table,
+                new String[]{"id", "title", "url", history ? "MAX(visit_time) AS visit_time" : "add_time"},
+                "instr(lower(title),?)>0 OR instr(lower(url),?)>0", new String[]{needle, needle},
+                history ? "url" : null, null, order, history ? "6" : bookmarks ? "5" : "3")) {
+            while (rows.moveToNext()) result.add(new Entry(rows.getLong(0), rows.getString(1),
+                    rows.getString(2), rows.getLong(3)));
+        }
+        return result;
+    }
+
+    public List<Entry> homeEntries(boolean bookmarks) {
+        List<Entry> result = new ArrayList<>();
+        try (Cursor rows = getReadableDatabase().query(bookmarks ? TABLE_BOOKMARKS : TABLE_QUICKLINKS,
+                new String[]{"id", "title", "url", "add_time"}, null, null, null, null,
+                "add_time DESC,id DESC", "32")) {
+            while (rows.moveToNext()) result.add(new Entry(rows.getLong(0), rows.getString(1),
+                    rows.getString(2), rows.getLong(3)));
+        }
+        // Keep the old grid order inside the newest window. Older entries remain searchable.
+        if (!bookmarks) java.util.Collections.reverse(result);
+        return result;
+    }
+
+    public List<Entry> bookmarksInFolderTree(String name) {
+        if (name == null || name.isEmpty() || "根目录".equals(name)) return listBookmarks();
+        // UNION also terminates on cycles in legacy folder trees.
+        String sql = "WITH RECURSIVE tree(name) AS (SELECT ? UNION SELECT f.name FROM "
+                + TABLE_FOLDERS + " f JOIN tree t ON f.parent=t.name) "
+                + "SELECT id,title,url,add_time,folder FROM " + TABLE_BOOKMARKS
+                + " WHERE folder IN (SELECT name FROM tree) ORDER BY add_time DESC,id DESC";
+        List<Entry> result = new ArrayList<>();
+        try (Cursor rows = getReadableDatabase().rawQuery(sql, new String[]{name})) {
+            while (rows.moveToNext()) result.add(new Entry(rows.getLong(0), rows.getString(1),
+                    rows.getString(2), rows.getLong(3), rows.getString(4)));
+        }
+        return result;
     }
 
     public List<Entry> listBookmarks() {
@@ -465,20 +611,24 @@ public final class BrowserDatabaseHelper extends SQLiteOpenHelper {
                 new String[]{String.valueOf(sinceMs)});
     }
 
-    public List<Entry> listHistory() {
+    public List<Entry> listHistory() { return historyPage("", 0, -1); }
+
+    public int historyCountSince(long sinceMs) {
+        String filter = sinceMs > 0 ? "visit_time >= ?" : null;
+        String[] args = sinceMs > 0 ? new String[]{Long.toString(sinceMs)} : null;
+        long count = android.database.DatabaseUtils.queryNumEntries(getReadableDatabase(), TABLE_HISTORY, filter, args);
+        return (int) Math.min(Integer.MAX_VALUE, count);
+    }
+
+    public List<Entry> historyPage(String query, int offset, int limit) {
+        String filter = query.isEmpty() ? null : "instr(lower(title),?)>0 OR instr(lower(url),?)>0";
+        String[] args = query.isEmpty() ? null : new String[]{query, query};
         List<Entry> out = new ArrayList<>();
-        Cursor c = getReadableDatabase().query(TABLE_HISTORY, null, null, null,
-                null, null, "visit_time DESC", "500");
-        try {
-            while (c.moveToNext()) {
-                int fIdx = c.getColumnIndex("folder");
-                out.add(new Entry(c.getLong(c.getColumnIndexOrThrow("id")),
-                        c.getString(c.getColumnIndexOrThrow("title")),
-                        c.getString(c.getColumnIndexOrThrow("url")),
-                        c.getLong(c.getColumnIndexOrThrow("visit_time"))));
-            }
-        } finally {
-            c.close();
+        try (Cursor rows = getReadableDatabase().query(TABLE_HISTORY,
+                new String[]{"id","title","url","visit_time"}, filter, args, null, null,
+                "visit_time DESC,id DESC", limit <= 0 ? null : Math.max(0, offset) + "," + limit)) {
+            while (rows.moveToNext()) out.add(new Entry(rows.getLong(0), rows.getString(1),
+                    rows.getString(2), rows.getLong(3)));
         }
         return out;
     }

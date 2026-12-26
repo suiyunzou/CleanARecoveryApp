@@ -554,6 +554,11 @@ public class KugouDataSource implements IMusicDataSource {
      */
     @Override
     public String resolvePlayUrl(SongInfo song) throws Exception {
+        return resolvePlayUrl(song, "128");
+    }
+
+    /** Quality is a preference for the existing signed-in provider, never a claim about a returned track. */
+    public String resolvePlayUrl(SongInfo song, String preferredQuality) throws Exception {
         if (song == null || isEmpty(song.hash)) {
             lastResolveFailReason = "歌曲缺少播放信息（hash 为空）";
             return null;
@@ -564,7 +569,7 @@ public class KugouDataSource implements IMusicDataSource {
         // search results, and the legacy public endpoints may return no URL.
         if (auth != null && !isEmpty(auth.token)) {
             try {
-                String url = tryConceptPlayUrl(song);
+                String url = tryConceptPlayUrl(song, normalizeQuality(preferredQuality));
                 if (!isEmpty(url)) {
                     lastResolveFailReason = null;
                     return url;

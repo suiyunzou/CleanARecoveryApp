@@ -103,7 +103,7 @@ public final class ProgressScanView extends View {
     }
 
     public void setPercent(int v) {
-        percent = Math.max(0, Math.min(100, v));
+        percent = Math.max(-1, Math.min(100, v));
         postInvalidateOnAnimation();
     }
 
@@ -136,12 +136,14 @@ public final class ProgressScanView extends View {
         ringRect.set(cx - ringRadius, ringCy - ringRadius, cx + ringRadius, ringCy + ringRadius);
 
         canvas.drawArc(ringRect, 0, 360, false, ringTrack);
-        if (percent > 0) {
+        if (percent < 0) {
+            canvas.drawArc(ringRect, sweepOffset, 105f, false, ringProgress);
+        } else if (percent > 0) {
             final float sweep = Math.max(6f, 360f * percent / 100f);
             canvas.drawArc(ringRect, -90 + sweepOffset * 0f, sweep, false, ringProgress);
         }
 
-        final String percentLabel = percent + "%";
+        final String percentLabel = percent < 0 ? "…" : percent + "%";
         float textY = ringCy - (textPercent.descent() + textPercent.ascent()) / 2f - dp(8);
         canvas.drawText(percentLabel, cx, textY, textPercent);
         textY = ringCy + dp(26);

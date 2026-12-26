@@ -5,7 +5,8 @@ public final class AlgorithmEvent {
         ALGORITHM_START,
         ALGORITHM_END,
         ALGORITHM_SKIPPED,
-        ALGORITHM_ERROR
+        ALGORITHM_ERROR,
+        ALGORITHM_PARTIAL
     }
 
     public final Kind kind;
@@ -58,6 +59,10 @@ public final class AlgorithmEvent {
 
     public static AlgorithmEvent algorithmSkipped(String algorithmId, String reason) {
         return new AlgorithmEvent(Kind.ALGORITHM_SKIPPED, algorithmId, 0L, 0, 0, 0, reason);
+    }
+
+    public static AlgorithmEvent partial(String algorithmId) {
+        return new AlgorithmEvent(Kind.ALGORITHM_PARTIAL, algorithmId, 0L, 0, 0, 0, "jpeg_parse_limit");
     }
 
     public static AlgorithmEvent algorithmError(String algorithmId, String reason) {

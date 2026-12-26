@@ -108,7 +108,8 @@
         <activity android:name="com.example.cleanrecovery.music.ui.PlaylistDetailActivity" android:exported="false" />
         <activity android:name="com.example.cleanrecovery.music.ui.DownloadActivity" android:exported="false" />
         <activity android:name="com.example.cleanrecovery.music.ui.MusicLoginActivity" android:exported="false" />
-        <activity android:name="com.example.cleanrecovery.ui.activity.UniversalDownloadActivity" android:exported="true">
+        <activity android:name="com.example.cleanrecovery.ui.activity.UniversalDownloadActivity"
+            android:windowSoftInputMode="stateHidden|adjustResize" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -118,6 +119,7 @@
         <service android:name=".download.YtDlpDownloadService" android:exported="false" android:foregroundServiceType="dataSync" />
         <activity
             android:name="com.example.cleanrecovery.ui.activity.BrowserActivity"
+            android:windowSoftInputMode="stateHidden|adjustResize"
             android:configChanges="orientation|screenSize|keyboardHidden"
             android:exported="true"
             android:launchMode="singleTop">
@@ -150,16 +152,6 @@
             </intent-filter>
         </activity>
 
-        <!-- SS 本地代理模块（Part B） -->
-        <activity android:name="com.example.cleanrecovery.proxy.ProxyActivity" android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden" />
-        <service
-            android:name="com.example.cleanrecovery.proxy.ProxyService"
-            android:exported="false"
-            android:foregroundServiceType="specialUse">
-            <property
-                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Local browser proxy engine" />
-        </service>
         <activity android:name="com.example.cleanrecovery.ui.activity.BookmarksActivity" android:exported="false" />
         <activity android:name="com.example.cleanrecovery.ui.activity.HistoryActivity" android:exported="false" />
         <activity android:name="com.example.cleanrecovery.ui.activity.BookmarkEditorActivity" android:exported="false" android:windowSoftInputMode="adjustResize" />
@@ -170,7 +162,6 @@
         <activity android:name="com.example.cleanrecovery.ui.activity.AdRulesPreviewActivity" android:exported="false" />
         <activity android:name="com.example.cleanrecovery.ui.activity.BrowserSiteSettingsActivity" android:exported="false" />
         <activity android:name="com.example.cleanrecovery.ui.activity.BrowserSearchSettingsActivity" android:exported="true" />
-        <activity android:name="com.example.cleanrecovery.ui.activity.BrowserHomeCustomizeActivity" android:exported="true" />
         <service
             android:name="com.example.cleanrecovery.ui.browser.BrowserCustomTabsService"
             android:exported="true">

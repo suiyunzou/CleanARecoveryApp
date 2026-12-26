@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/core_drawer"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:fitsSystemWindows="true"
+    android:fillViewport="true"
+    android:scrollbars="none">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:paddingHorizontal="14dp"
+        android:paddingTop="16dp"
+        android:paddingBottom="20dp">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:paddingStart="14dp"
+            android:paddingBottom="24dp">
+            <TextView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="@string/app_name"
+                android:textSize="29sp"
+                android:textColor="@color/core_text"
+                android:textStyle="bold" />
+            <ImageButton android:id="@+id/core_drawer_close" style="@style/CoreToolbarIcon"
+                android:contentDescription="@string/core_nav_close"
+                android:src="@drawable/ic_close" android:padding="14dp"
+                android:tint="@color/core_secondary" />
+        </LinearLayout>
+
+        <TextView android:id="@id/core_nav_home" style="@style/CoreDrawerItem"
+            android:text="@string/core_nav_home_detail"/>
+        <TextView android:id="@id/core_nav_music" style="@style/CoreDrawerItem"
+            android:text="@string/core_nav_music"/>
+        <TextView android:id="@id/core_nav_browser" style="@style/CoreDrawerItem"
+            android:text="@string/core_nav_browse_detail"/>
+        <FrameLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:clipChildren="false">
+            <ImageView android:layout_width="42dp" android:layout_height="50dp"
+                android:layout_gravity="start|center_vertical" android:translationY="-5dp"
+                android:src="@drawable/core_drawer_branch" android:importantForAccessibility="no"/>
+            <TextView android:id="@+id/core_nav_download" style="@style/CoreDrawerItem"
+                android:text="@string/core_nav_download_detail"
+                android:minHeight="50dp" android:paddingStart="44dp" android:textSize="15sp"/>
+        </FrameLayout>
+
+        <Space android:layout_width="1dp" android:layout_height="16dp" android:layout_weight="1"/>
+        <View android:layout_width="match_parent" android:layout_height="1dp"
+            android:layout_marginHorizontal="14dp" android:layout_marginBottom="8dp"
+            android:background="@color/core_line"/>
+        <TextView android:id="@id/core_nav_settings" style="@style/CoreDrawerItem"
+            android:text="@string/core_nav_settings"/>
+    </LinearLayout>
+</ScrollView>

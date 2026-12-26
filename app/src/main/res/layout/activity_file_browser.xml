@@ -17,6 +17,11 @@
         android:paddingStart="@dimen/space_sm"
         android:paddingEnd="@dimen/space_sm">
 
+        <ImageButton
+            android:id="@+id/core_nav_open"
+            style="@style/CoreDrawerIcon"
+            android:tint="@color/text_primary" />
+
         <TextView
             android:id="@+id/file_browser_title"
             android:layout_width="0dp"
@@ -374,5 +379,4 @@
         </LinearLayout>
     </LinearLayout>
 
-    <include layout="@layout/include_app_bottom_nav" />
 </LinearLayout>

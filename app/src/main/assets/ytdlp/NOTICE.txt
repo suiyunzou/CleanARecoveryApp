@@ -1,18 +1,23 @@
 Bundled Android downloader
 
-Android wrapper / Python / FFmpeg / QuickJS: youtubedl-android 0.18.1
+Android wrapper / Python / QuickJS: youtubedl-android 0.18.1
 Source: https://github.com/yausername/youtubedl-android/tree/0.18.1
 Maven artifacts: io.github.junkfood02.youtubedl-android:library:0.18.1
-                 io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1
 Wrapper license: GPL-3.0 (LICENSE.youtubedl-android)
 Native component build instructions and upstream notices:
 https://github.com/yausername/youtubedl-android/blob/0.18.1/BUILD_PYTHON.md
-https://github.com/yausername/youtubedl-android/blob/0.18.1/BUILD_FFMPEG.md
+Python packaging changes are described in app/src/mediaTools/runtime.gradle.
 
-Packaged yt-dlp script: 2026.08.19, official release, unmodified
-Source: https://github.com/yt-dlp/yt-dlp/tree/2026.08.19
-Binary: https://github.com/yt-dlp/yt-dlp/releases/download/2026.08.19/yt-dlp
-SHA-256: 1fa6733c37ea6fb51c99ad8fe785e7b7e5f3246c9b980230329d4fb72ed8d4d6
+Local FFmpeg / FFprobe 7.1.6, standalone command-line tools linked to bundled LGPL shared libraries.
+Source (unmodified): https://ffmpeg.org/releases/ffmpeg-7.1.6.tar.xz
+License: LGPL-2.1-or-later (LICENSE.ffmpeg)
+Build instructions and the exact configuration: app/src/mediaTools/build-ffmpeg.sh
+Downloads use yt-dlp. FFmpeg handles local media without network protocols.
+
+Packaged yt-dlp script: 2026.12.12, official release, unmodified
+Source: https://github.com/yt-dlp/yt-dlp/tree/2026.12.12
+Binary: https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp
+SHA-256: 64dc23fcd1838b1c085d20b4e60c63add7d8847f93348f58f28dc91ddf9a07cf
 License: Unlicense (LICENSE.yt-dlp); included dependencies retain their licenses.
 The script includes yt-dlp-ejs; upstream source and notices:
 https://github.com/yt-dlp/ejs

@@ -2,6 +2,7 @@
 import argparse
 import copy
 import hashlib
+import io
 import json
 from pathlib import Path
 import shutil
@@ -9,7 +10,8 @@ import urllib.parse
 import zipfile
 
 ABIS = ("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
-MAX_APK = 300 * 1024 * 1024
+MAX_UNIVERSAL_APK = 100_000_000  # also applies to older clients receiving the compatibility APK
+MAX_DEVICE_APK = 100_000_000
 
 
 def apk_names(code):
@@ -28,13 +30,32 @@ def inspect_apk(path, expected_abis):
         actual = {name.split("/")[1] for name in names if name.startswith("lib/") and name.endswith(".so")}
         if actual != set(expected_abis):
             raise ValueError(f"{path.name}: expected ABIs {expected_abis}, got {actual}")
+        linked = {
+            "libpython3.12.so.1.0": "libshu_libpython3_12_so_1_0.so",
+            "libcrypto.so.3": "libshu_libcrypto_so_3.so", "libssl.so.3": "libshu_libssl_so_3.so",
+            "libsqlite3.so.3.50.4": "libshu_libsqlite3_so_3_50_4.so", "libc++_shared.so": "libshu_libc___shared_so.so",
+        }
+        media = ("libavformat-shu.so", "libavcodec-shu.so", "libavfilter-shu.so",
+                 "libswresample-shu.so", "libavutil-shu.so")
+        binaries = ("libpython.so", "libffmpeg.so", "libffprobe.so", "libqjs.so", *media, *linked.values())
+        required = {"assets/engine/python312.zip"}
+        required.update(f"lib/{abi}/{name}" for abi in expected_abis for name in (*binaries, "libpython.zip.so"))
+        if not required <= names:
+            raise ValueError(f"{path.name}: missing native runtime files {required - names}")
+        with zipfile.ZipFile(io.BytesIO(apk.read("assets/engine/python312.zip"))) as modules:
+            if not {"encodings/__init__.py", "json/__init__.py", "urllib/request.py"} <= set(modules.namelist()):
+                raise ValueError(f"{path.name}: incomplete standard library")
         for abi in expected_abis:
-            required = {f"lib/{abi}/{name}" for name in (
-                "libpython.zip.so", "libpython.so", "libffmpeg.zip.so", "libffmpeg.so", "libqjs.so")}
-            if abi in ("arm64-v8a", "x86_64"):
-                required.add(f"lib/{abi}/libmihomo.so")
-            if not required <= names:
-                raise ValueError(f"{path.name}: missing native runtime files {required - names}")
+            prefix = f"lib/{abi}/"
+            for name in binaries:
+                with apk.open(prefix + name) as elf:
+                    if elf.read(4) != b"\x7fELF":
+                        raise ValueError(f"{path.name}: invalid executable for {abi}: {name}")
+            with zipfile.ZipFile(io.BytesIO(apk.read(prefix + "libpython.zip.so"))) as runtime:
+                duplicate = {"usr/lib/" + name for name in linked} | {
+                    "usr/lib/quickjs/libquickjs.a", "usr/lib/python3.12/encodings/__init__.py"}
+                if duplicate.intersection(runtime.namelist()) or prefix + "libffmpeg.zip.so" in names:
+                    raise ValueError(f"{path.name}: duplicated runtime for {abi}")
         # All shared content and same-ABI libraries must survive packaging intact.
         return {entry.filename: (entry.CRC, entry.file_size) for entry in apk.infolist()
                 if entry.filename != "AndroidManifest.xml" and not entry.filename.startswith("META-INF/")}
@@ -53,7 +74,8 @@ def prepare(apk_dir, output, code):
     output.mkdir(parents=True, exist_ok=True)
     checksums = []
     for abi, name in apk_names(code).items():
-        if not 0 < source[abi].stat().st_size <= MAX_APK:
+        limit = MAX_DEVICE_APK if abi else MAX_UNIVERSAL_APK
+        if not 0 < source[abi].stat().st_size <= limit:
             raise ValueError(f"Invalid APK size: {source[abi]}")
         destination = output / name
         shutil.copyfile(source[abi], destination)

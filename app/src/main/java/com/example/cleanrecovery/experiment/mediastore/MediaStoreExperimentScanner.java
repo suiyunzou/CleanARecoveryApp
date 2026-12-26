@@ -6,6 +6,7 @@ import android.os.Build;
 import android.provider.MediaStore;
 
 import com.example.cleanrecovery.experiment.RecoveryCandidate;
+import com.example.cleanrecovery.recovery.RecoveryType;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -38,36 +39,44 @@ public final class MediaStoreExperimentScanner {
 
     public List<RecoveryCandidate> scan(Callback callback) {
         ArrayList<RecoveryCandidate> results = new ArrayList<>();
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            return results;
-        }
-        for (String volume : MediaStore.getExternalVolumeNames(context)) {
-            if (callback != null && callback.isCancelled()) break;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                results.addAll(scanVolume(volume, MediaStoreQuerySpec.trashedImages(volume), false, callback));
-                results.addAll(scanVolume(volume, MediaStoreQuerySpec.trashedVideos(volume), false, callback));
-                results.addAll(scanVolume(volume, MediaStoreQuerySpec.trashedAudio(volume), false, callback));
-                results.addAll(scanVolume(volume, MediaStoreQuerySpec.trashedFiles(volume), true, callback));
-            }
-            results.addAll(scanVolume(volume, MediaStoreQuerySpec.pendingImages(volume), false, callback));
-            results.addAll(scanVolume(volume, MediaStoreQuerySpec.pendingVideos(volume), false, callback));
-            results.addAll(scanVolume(volume, MediaStoreQuerySpec.pendingAudio(volume), false, callback));
-            results.addAll(scanVolume(volume, MediaStoreQuerySpec.pendingFiles(volume), true, callback));
-        }
+        scanInto(null, callback, results);
         return results;
+    }
+
+    /** The app consumes rows as they arrive. Only legacy experiment callers need a retained list. */
+    public void stream(RecoveryType type, Callback callback) {
+        scanInto(type, callback, null);
+    }
+
+    private void scanInto(RecoveryType type, Callback callback, List<RecoveryCandidate> results) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return;
+        for (String volume : MediaStore.getExternalVolumeNames(context)) {
+            if (callback != null && callback.isCancelled()) return;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                if (type == null || type == RecoveryType.IMAGE) scanVolume(volume, MediaStoreQuerySpec.trashedImages(volume), false, callback, results);
+                if (type == null || type == RecoveryType.VIDEO) scanVolume(volume, MediaStoreQuerySpec.trashedVideos(volume), false, callback, results);
+                if (type == null || type == RecoveryType.AUDIO) scanVolume(volume, MediaStoreQuerySpec.trashedAudio(volume), false, callback, results);
+                if (type == null || type == RecoveryType.DOCUMENT) scanVolume(volume, MediaStoreQuerySpec.trashedFiles(volume), true, callback, results);
+            }
+            if (type == null || type == RecoveryType.IMAGE) scanVolume(volume, MediaStoreQuerySpec.pendingImages(volume), false, callback, results);
+            if (type == null || type == RecoveryType.VIDEO) scanVolume(volume, MediaStoreQuerySpec.pendingVideos(volume), false, callback, results);
+            if (type == null || type == RecoveryType.AUDIO) scanVolume(volume, MediaStoreQuerySpec.pendingAudio(volume), false, callback, results);
+            if (type == null || type == RecoveryType.DOCUMENT) scanVolume(volume, MediaStoreQuerySpec.pendingFiles(volume), true, callback, results);
+        }
     }
 
     private static final int PROGRESS_INTERVAL = 25;
 
-    private List<RecoveryCandidate> scanVolume(
+    private void scanVolume(
             String volumeName,
             MediaStoreQuerySpec spec,
             boolean filesCollection,
-            Callback callback
+            Callback callback,
+            List<RecoveryCandidate> results
     ) {
-        ArrayList<RecoveryCandidate> results = new ArrayList<>();
+        if (callback != null && callback.isCancelled()) return;
         try (Cursor cursor = MediaStoreQueryExecutor.query(context.getContentResolver(), spec)) {
-            if (cursor == null) return results;
+            if (cursor == null) return;
             int dataColumn = cursor.getColumnIndex(MediaStore.MediaColumns.DATA);
             int row = 0;
             while (cursor.moveToNext()) {
@@ -79,7 +88,7 @@ public final class MediaStoreExperimentScanner {
                 RecoveryCandidate candidate = MediaStoreCandidateMapper.fromCursor(
                         cursor, spec.collectionUri, spec.queryMode, volumeName, filesCollection,
                         dataPath, probeResult);
-                results.add(candidate);
+                if (results != null) results.add(candidate);
                 if (callback != null) {
                     callback.onCandidate(candidate);
                     row++;
@@ -89,6 +98,5 @@ public final class MediaStoreExperimentScanner {
                 }
             }
         }
-        return results;
     }
 }

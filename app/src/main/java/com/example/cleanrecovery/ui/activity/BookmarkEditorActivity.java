@@ -154,7 +154,7 @@ public final class BookmarkEditorActivity extends Activity {
         row.addView(icon, new LinearLayout.LayoutParams(dp(30), dp(30)));
 
         folderValue = new TextView(this);
-        folderValue.setText(folder);
+        folderValue.setText(db.folderPath(folder));
         folderValue.setTextSize(16);
         folderValue.setTextColor(getColor(R.color.text_primary));
         folderValue.setBackgroundResource(R.drawable.bg_via_input);
@@ -203,7 +203,7 @@ public final class BookmarkEditorActivity extends Activity {
             ic.setColorFilter(0xff3c3c3c);
             row.addView(ic, new LinearLayout.LayoutParams(dp(26), dp(26)));
             TextView tv = new TextView(this);
-            tv.setText(name);
+            tv.setText(db.folderPath(name));
             tv.setTextSize(15);
             tv.setTextColor(getColor(R.color.text_primary));
             tv.setPadding(dp(16), 0, 0, 0);
@@ -211,7 +211,7 @@ public final class BookmarkEditorActivity extends Activity {
             final String picked = name;
             row.setOnClickListener(v -> {
                 folder = picked;
-                folderValue.setText(picked);
+                folderValue.setText(db.folderPath(picked));
                 dropdownBox.setVisibility(View.GONE);
                 chevron.setRotation(0);
             });
@@ -254,7 +254,7 @@ public final class BookmarkEditorActivity extends Activity {
             String name = data.getStringExtra(EXTRA_RESULT_NAME);
             if (name != null && !name.isEmpty()) {
                 folder = name;
-                folderValue.setText(name);
+                folderValue.setText(db.folderPath(name));
                 rebuildDropdown();
             }
         }
@@ -268,13 +268,13 @@ public final class BookmarkEditorActivity extends Activity {
             return;
         }
         if (mode == MODE_NEW_FOLDER) {
-            if (!db.addFolder(title)) {
+            String created = db.createFolder(title, folder);
+            if (created == null) {
                 GlassToast.makeText(this, R.string.via_bk_folder_exists, GlassToast.LENGTH_SHORT).show();
                 return;
             }
-            db.moveFolder(title, folder);
             Intent data = new Intent();
-            data.putExtra(EXTRA_RESULT_NAME, title);
+            data.putExtra(EXTRA_RESULT_NAME, created);
             setResult(RESULT_OK, data);
             finish();
             return;
@@ -285,7 +285,10 @@ public final class BookmarkEditorActivity extends Activity {
                     GlassToast.LENGTH_SHORT).show();
             return;
         }
-        db.updateBookmark(bookmarkId, title, url, folder);
+        if (!db.updateBookmark(bookmarkId, title, url, folder)) {
+            GlassToast.makeText(this, "保存失败，请检查网址是否重复或书签是否已删除", GlassToast.LENGTH_LONG).show();
+            return;
+        }
         setResult(RESULT_OK);
         finish();
     }

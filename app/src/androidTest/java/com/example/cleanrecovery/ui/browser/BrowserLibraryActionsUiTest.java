@@ -192,7 +192,6 @@ public class BrowserLibraryActionsUiTest {
         Class<?>[] pages = {BookmarksActivity.class,
                 com.example.cleanrecovery.ui.activity.BrowserSettingsActivity.class,
                 com.example.cleanrecovery.ui.activity.BrowserSearchSettingsActivity.class,
-                com.example.cleanrecovery.ui.activity.BrowserHomeCustomizeActivity.class,
                 com.example.cleanrecovery.ui.activity.BrowserSiteSettingsActivity.class,
                 com.example.cleanrecovery.ui.activity.BrowserDownloadsActivity.class,
                 com.example.cleanrecovery.ui.activity.BrowserSnifferActivity.class,

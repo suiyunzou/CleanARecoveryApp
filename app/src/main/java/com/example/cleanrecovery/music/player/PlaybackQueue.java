@@ -162,6 +162,13 @@ public final class PlaybackQueue {
         resetRandom();
     }
 
+    /** Remaining play-next entries take precedence over either end condition. */
+    boolean atEndOfPass(boolean shuffle) {
+        if (isPending(index + 1)) return false;
+        if (!shuffle) return index >= size() - 1;
+        return candidates.isEmpty() && randomCursor + 1 >= randomHistory.size();
+    }
+
     public void next(boolean shuffle, boolean repeatCurrent) {
         if (entries.isEmpty() || repeatCurrent) return;
         if (isPending(index + 1)) {

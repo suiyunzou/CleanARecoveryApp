@@ -21,10 +21,15 @@ public final class LostDirOrphanSnifferAlgorithmTest {
         File lostDir = new File(root, "LOST.DIR");
         assertTrue(lostDir.mkdir());
         File orphan = new File(lostDir, "12345");
-        writeBytes(orphan, (byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xE0);
+        writeBytes(new File(lostDir, "broken"), 255, 216, 255, 224);
+        java.nio.file.Files.write(orphan.toPath(),
+                com.example.cleanrecovery.experiment.jpeg.JpegFixture.image(0x5599aa));
 
         List<RecoveryCandidate> candidates = runScan(root, RecoveryType.IMAGE);
         assertEquals(1, candidates.size());
+        assertEquals(orphan.getAbsolutePath(), candidates.get(0).sourceUriOrPath);
+        assertEquals("STRUCTURE_ONLY", candidates.get(0).decodeStatus);
+        assertEquals(64, candidates.get(0).sha256.length());
     }
 
     @Test

@@ -37,6 +37,24 @@ public final class AccessibleSignatureSnifferAlgorithm implements RecoveryAlgori
         scanRoot(Environment.getExternalStorageDirectory(), context, callback);
     }
 
+    /** A name without an extension is not evidence of a deletion. */
+    public static boolean hasRecoveryEvidence(String path) {
+        if (path == null || path.isEmpty()) return false;
+        if (SignatureSnifferSupport.isLostDirPath(path)) return true;
+        String normalized = path.replace('\\', '/').toLowerCase(java.util.Locale.ROOT);
+        if (normalized.contains("/.trash/files/")) return true;
+        int begin = normalized.indexOf("/.trash-");
+        if (begin < 0) return false;
+        int uid = begin + "/.trash-".length();
+        int slash = normalized.indexOf('/', uid);
+        if (slash <= uid || !normalized.startsWith("/files/", slash)) return false;
+        for (int i = uid; i < slash; i++) {
+            char c = normalized.charAt(i);
+            if (c < '0' || c > '9') return false;
+        }
+        return true;
+    }
+
     void scanRoot(java.io.File root, AlgorithmContext context, AlgorithmCallback callback) {
         support.walkAndProbe(
                 root,
@@ -45,7 +63,11 @@ public final class AccessibleSignatureSnifferAlgorithm implements RecoveryAlgori
                 new SignatureSnifferSupport.FileFilter() {
                     @Override
                     public boolean shouldProbe(File file) {
-                        return SignatureSnifferSupport.isExtensionless(file);
+                        // Cache containers need range validation, not a match on the first bytes.
+                        String path = file.getAbsolutePath();
+                        return SignatureSnifferSupport.isExtensionless(file)
+                                && !SignatureSnifferSupport.isLostDirPath(path)
+                                && hasRecoveryEvidence(path);
                     }
                 }
         );

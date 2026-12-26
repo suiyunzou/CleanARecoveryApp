@@ -169,7 +169,7 @@ jobs:
               exit 0
             fi
           else
-            printf '浏览体验与功能更新。\n\n下载说明：\n- arm64-v8a：64 位 ARM 手机。\n- armeabi-v7a：32 位 ARM 设备。\n- x86_64 / x86：对应架构的模拟器或设备。\n- 无架构后缀：通用备用包，兼容旧版应用内更新。\n\n新版应用内更新自动选择设备支持的架构。所有安装包保留对应架构原有功能，32 位包不含 Mihomo 内核。\n\n版本号：%s\n源码提交：%s\n' "$VERSION_CODE" "$GITHUB_SHA" > notes.txt
+            printf '浏览体验与功能更新。\n\n下载说明：\n- arm64-v8a：64 位 ARM 手机。\n- armeabi-v7a：32 位 ARM 设备。\n- x86_64 / x86：对应架构的模拟器或设备。\n- 无架构后缀：通用备用包，兼容旧版应用内更新。\n\n新版应用内更新自动选择设备支持的架构。浏览器和下载使用设备已有的网络连接。\n\n版本号：%s\n源码提交：%s\n' "$VERSION_CODE" "$GITHUB_SHA" > notes.txt
             gh release create "$tag" --target "$GITHUB_SHA" --title "枢 $VERSION_NAME" --notes-file notes.txt --draft
           fi
           gh release upload "$tag" release/* --clobber

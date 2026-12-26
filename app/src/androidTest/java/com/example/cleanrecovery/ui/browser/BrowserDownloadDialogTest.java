@@ -28,7 +28,6 @@ import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.lang.reflect.Field;
 import java.net.InetAddress;
-import java.net.Proxy;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -88,7 +87,6 @@ public class BrowserDownloadDialogTest {
     }
 
     @Test public void successfulHeadReplacesAnEditedNameAndUsesItsOwnUrlCookieAndReferer() throws Exception {
-        assertEquals("Local metadata tests never alter the user's proxy", Proxy.NO_PROXY, BrowserScriptHttp.currentProxy());
         withActivity(activity -> {
             String cookieName = "dialog" + UUID.randomUUID().toString().replace("-", "");
             CookieManager cookies = CookieManager.getInstance();
@@ -132,7 +130,6 @@ public class BrowserDownloadDialogTest {
     }
 
     @Test public void cancellingBeforeHeadFinishesCannotChangeTheClosedDialogOrConfirmDownload() throws Exception {
-        assertEquals(Proxy.NO_PROXY, BrowserScriptHttp.currentProxy());
         withActivity(activity -> {
             try (HeadServer server = new HeadServer(200, 2048, "application/pdf", "attachment; filename=late.pdf")) {
                 AtomicInteger confirmations = new AtomicInteger();
@@ -159,7 +156,6 @@ public class BrowserDownloadDialogTest {
     }
 
     @Test public void failedHeadKeepsTheEditedNameAndCopyClosesWithoutConfirming() throws Exception {
-        assertEquals(Proxy.NO_PROXY, BrowserScriptHttp.currentProxy());
         withActivity(activity -> {
             await(() -> main(() -> activity.getWindow().getDecorView().hasWindowFocus()));
             ClipboardManager clipboard = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);

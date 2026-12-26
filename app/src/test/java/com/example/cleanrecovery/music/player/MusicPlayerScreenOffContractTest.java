@@ -20,6 +20,8 @@ public class MusicPlayerScreenOffContractTest {
         String serviceCode = new String(Files.readAllBytes(service), StandardCharsets.UTF_8);
         assertTrue(serviceCode.contains("player.getState() == MusicPlayer.State.LOADING"));
         assertTrue(serviceCode.contains("transitionWakeLock.acquire(60_000L)"));
-        assertTrue(serviceCode.contains("if (keepForeground)"));
+        assertTrue(serviceCode.contains("boolean keepForeground = isPlaying || player.getState() == MusicPlayer.State.LOADING;"));
+        assertTrue(serviceCode.contains("if (keepForeground || foregroundStart) startForeground("));
+        assertTrue(serviceCode.contains("if (!keepForeground) {"));
     }
 }

@@ -121,7 +121,7 @@ public final class LogEvidenceImportAlgorithm implements RecoveryAlgorithm {
 
     private static Uri collectionFor(RecoveryType type) {
         if (type == null) {
-            return null;
+            return MediaStore.Files.getContentUri("external");
         }
         switch (type) {
             case IMAGE:

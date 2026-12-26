@@ -21,8 +21,12 @@ public final class RecoveryItem {
     public final RecoverySourceKind sourceKind;
     /** Backing file path when known (e.g. MediaStore {@code _data}); used for cross-source dedup. */
     public final String sourceFilePath;
+    /** Optional digest of the exact embedded range, absent on older snapshots. */
+    public final String expectedSha256;
     /** True when real backing data was verified for this item; false = index/evidence only. */
     public final boolean recoverable;
+    /** Immutable source capability. A temporary read error changes only recoverable. */
+    final boolean sourceEligible;
     /** Epoch millis when system trash auto-purges this item (0 = not applicable). */
     public final long expiresAt;
     public boolean selected;
@@ -85,6 +89,30 @@ public final class RecoveryItem {
             long expiresAt,
             String sourceFilePath
     ) {
+        this(type, name, path, size, modifiedAt, width, height, suspectedDeleted, sourceKind,
+                recoverable, expiresAt, sourceFilePath, null);
+    }
+
+    public RecoveryItem(RecoveryType type, String name, String path, long size, long modifiedAt,
+                        int width, int height, boolean suspectedDeleted, RecoverySourceKind sourceKind,
+                        boolean recoverable, long expiresAt, String sourceFilePath, String expectedSha256) {
+        this(type, name, path, size, modifiedAt, width, height, suspectedDeleted, sourceKind,
+                recoverable, expiresAt, sourceFilePath, expectedSha256, recoverable);
+    }
+
+    RecoveryItem(RecoveryItem source, boolean readable) {
+        this(source.type, source.name, source.path, source.size, source.modifiedAt,
+                source.width, source.height, source.suspectedDeleted, source.sourceKind,
+                source.sourceEligible && readable, source.expiresAt, source.sourceFilePath,
+                source.expectedSha256, source.sourceEligible);
+    }
+
+    private RecoveryItem(RecoveryType type, String name, String path, long size, long modifiedAt,
+                         int width, int height, boolean suspectedDeleted, RecoverySourceKind sourceKind,
+                         boolean recoverable, long expiresAt, String sourceFilePath, String expectedSha256,
+                         boolean sourceEligible) {
+        this.sourceEligible = sourceEligible;
+        this.expectedSha256 = expectedSha256 == null || expectedSha256.isEmpty() ? null : expectedSha256;
         this.type = type;
         this.name = name;
         this.path = path;

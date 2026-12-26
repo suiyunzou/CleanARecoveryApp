@@ -19,6 +19,8 @@ public final class BrowserToolbarLayout {
     private final HorizontalScrollView tabStrip;
     private int mode = -1;
     private boolean editing;
+    private boolean landing;
+    private boolean pageDrawerEnabled;
     private boolean tabsEnabled;
     private final boolean preview;
 
@@ -41,6 +43,15 @@ public final class BrowserToolbarLayout {
         tabItems = new LinearLayout(root.getContext());
         tabStrip.addView(tabItems, new ViewGroup.LayoutParams(-2, -1));
         apply(1, false, false);
+        if (!preview) {
+            root.addOnLayoutChangeListener((v, left, t, right, b, oldLeft, ot, oldRight, ob) -> {
+                if (right - left != oldRight - oldLeft) fitHomeHeader();
+            });
+            address.findViewById(R.id.browser_bar_page).addOnLayoutChangeListener(
+                    (v, left, t, right, b, oldLeft, ot, oldRight, ob) -> {
+                        if (right - left != oldRight - oldLeft) fitPageDrawer();
+                    });
+        }
     }
 
     private LinearLayout column() {
@@ -56,9 +67,17 @@ public final class BrowserToolbarLayout {
     }
 
     public void apply(int mode, boolean tabsEnabled, boolean editing) {
+        apply(mode, tabsEnabled, editing, false);
+    }
+
+    /** Every built-in start page has one top row, independent of the document toolbar mode. */
+    public void apply(int mode, boolean tabsEnabled, boolean editing, boolean landing) {
+        if (landing) mode = 0;
         boolean compact = mode == 0 || mode == 2;
-        tabsEnabled &= compact;
-        if (this.mode == mode && this.editing == editing && this.tabsEnabled == tabsEnabled) return;
+        tabsEnabled &= compact && !landing;
+        if (this.mode == mode && this.editing == editing && this.tabsEnabled == tabsEnabled
+                && this.landing == landing) return;
+        this.landing = landing;
         this.mode = mode;
         this.editing = editing;
         this.tabsEnabled = tabsEnabled;
@@ -66,11 +85,12 @@ public final class BrowserToolbarLayout {
         top.removeAllViews(); bottom.removeAllViews();
         navigation.findViewById(R.id.browser_nav_back).setVisibility(compact ? View.GONE : View.VISIBLE);
         navigation.findViewById(R.id.browser_nav_forward).setVisibility(compact ? View.GONE : View.VISIBLE);
-        navigation.setVisibility(editing && compact ? View.GONE : View.VISIBLE);
+        navigation.findViewById(R.id.browser_home).setVisibility(landing ? View.GONE : View.VISIBLE);
+        navigation.setVisibility(editing ? View.GONE : View.VISIBLE);
         LinearLayout addressHost = mode == 2 || mode == 3 ? bottom : top;
         if (compact) {
             compactRow.addView(address, new LinearLayout.LayoutParams(0, dp(48), 1));
-            compactRow.addView(navigation, new LinearLayout.LayoutParams(dp(176), dp(48)));
+            compactRow.addView(navigation, new LinearLayout.LayoutParams(dp(landing ? 96 : 176), dp(48)));
             if (tabsEnabled && mode == 2) addressHost.addView(tabStrip, new LinearLayout.LayoutParams(-1, dp(36)));
             addressHost.addView(compactRow, new LinearLayout.LayoutParams(-1, dp(48)));
             if (tabsEnabled && mode == 0) addressHost.addView(tabStrip, new LinearLayout.LayoutParams(-1, dp(36)));
@@ -81,7 +101,7 @@ public final class BrowserToolbarLayout {
         for (int id : new int[]{R.id.browser_bar_home, R.id.browser_bar_page}) {
             View bar = root.findViewById(id);
             boolean rounded = preview || (compact && id == R.id.browser_bar_page);
-            FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(-1, dp(rounded ? 40 : 48), Gravity.CENTER);
+            FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(-1, dp(48), Gravity.CENTER);
             params.leftMargin = rounded ? dp(compact ? 12 : mode == 3 ? 16 : 12) : 0;
             params.rightMargin = rounded ? dp(compact ? 0 : mode == 3 ? 16 : 12) : 0;
             bar.setLayoutParams(params);
@@ -90,11 +110,44 @@ public final class BrowserToolbarLayout {
             pill.setCornerRadius(dp(24));
             bar.setBackground(pill);
         }
+        fitHomeHeader();
+    }
+
+    /** Preserve 48dp tap targets when a split window or large font leaves no room for the title. */
+    private void fitHomeHeader() {
+        if (preview || !landing || editing) return;
+        int width = root.getWidth() - root.getPaddingLeft() - root.getPaddingRight();
+        if (width <= 0) width = dp(root.getResources().getConfiguration().screenWidthDp);
+        // Drawer, download, tabs and menu are always present. Scanning is also available in the editor.
+        int available = width - dp(96) - 2 * dp(48);
+        TextView title = address.findViewById(R.id.browser_home_title);
+        float needed = title.getPaint().measureText(title.getText().toString())
+                + title.getPaddingLeft() + title.getPaddingRight();
+        boolean fits = available >= needed;
+        boolean useSearch = !fits && available >= dp(48);
+        title.setVisibility(fits ? View.VISIBLE : useSearch ? View.GONE : View.INVISIBLE);
+        address.findViewById(R.id.browser_search_toggle).setVisibility(useSearch ? View.VISIBLE : View.GONE);
+    }
+
+    public void setPageDrawerEnabled(boolean enabled) {
+        pageDrawerEnabled = enabled;
+        fitPageDrawer();
+    }
+
+    private void fitPageDrawer() {
+        if (preview) return;
+        View row = address.findViewById(R.id.browser_bar_page);
+        TextView title = address.findViewById(R.id.browser_page_title);
+        // Measure the address row itself, excluding compact navigation and outer margins.
+        int minTitle = Math.max(dp(176), Math.round(9 * title.getTextSize())
+                + title.getPaddingLeft() + title.getPaddingRight());
+        boolean show = pageDrawerEnabled && !landing && !editing && row.getWidth() >= 3 * dp(48) + minTitle;
+        row.findViewById(R.id.core_nav_open_page).setVisibility(show ? View.VISIBLE : View.GONE);
     }
 
     public void setHidden(boolean hidden) {
         top.setVisibility(hidden ? View.GONE : View.VISIBLE);
-        bottom.setVisibility(hidden ? View.GONE : View.VISIBLE);
+        bottom.setVisibility(hidden || landing ? View.GONE : View.VISIBLE);
     }
 
     public void updateTabs(java.util.List<String> titles, java.util.List<android.graphics.Bitmap> icons, int selected,
@@ -153,8 +206,8 @@ public final class BrowserToolbarLayout {
         tabStrip.setBackgroundColor(background);
         for (int id : new int[]{R.id.browser_nav_back, R.id.browser_nav_forward, R.id.browser_home,
                 R.id.browser_tabs, R.id.browser_menu, R.id.browser_site_info, R.id.browser_reload,
-                R.id.browser_search_toggle, R.id.browser_hide_bar, R.id.browser_edit_scan, R.id.browser_edit_search, R.id.browser_url_go,
-                R.id.browser_app_home, R.id.browser_edit_clear}) {
+                R.id.browser_search_toggle, R.id.browser_edit_scan, R.id.browser_edit_search, R.id.browser_url_go,
+                R.id.browser_app_home, R.id.browser_edit_clear, R.id.core_nav_open, R.id.core_nav_open_page}) {
             ((android.widget.ImageView) root.findViewById(id)).setColorFilter(foreground);
         }
         ((TextView)root.findViewById(R.id.browser_url_input)).setTextColor(foreground);

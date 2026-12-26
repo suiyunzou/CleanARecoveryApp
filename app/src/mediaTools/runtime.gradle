@@ -1,0 +1,125 @@
+import org.apache.tools.zip.ZipEntry
+import org.apache.tools.zip.ZipFile
+import org.apache.tools.zip.ZipOutputStream
+
+buildscript {
+    dependencies {
+        // Use the ZIP implementation in the pinned Gradle distribution for Unix modes.
+        classpath files(fileTree(new File(gradle.gradleHomeDir, "lib")) { include "ant-1.*.jar" })
+    }
+}
+
+// The runtime AAR is pinned. Preserve ELF files and Unix symlinks, and keep the
+// common Python standard library in a single zipimport archive for every ABI.
+abstract class CompactPython extends DefaultTask {
+    @InputFile @PathSensitive(PathSensitivity.NONE)
+    abstract RegularFileProperty getSourceAar()
+    @OutputDirectory abstract DirectoryProperty getNativeDir()
+    @OutputDirectory abstract DirectoryProperty getAssetDir()
+
+    static void put(ZipOutputStream output, ZipEntry entry, byte[] data) {
+        output.putNextEntry(entry)
+        output.write(data)
+        output.closeEntry()
+    }
+
+    @TaskAction void pack() {
+        def destination = assetDir.get().file("engine/python312.zip").asFile
+        destination.parentFile.mkdirs()
+        def common = [:]
+        def variants = [] as Set
+        new java.util.zip.ZipFile(sourceAar.get().asFile).withCloseable { aar ->
+            aar.entries().each { payload ->
+                if (!(payload.name ==~ /jni\/[^\/]+\/libpython\.zip\.so/)) return
+                String abi = payload.name.split('/')[1]
+                File input = new File(temporaryDir, abi + ".zip")
+                input.withOutputStream { out -> aar.getInputStream(payload).withCloseable { it.transferTo(out) } }
+                File target = nativeDir.get().file("$abi/libpython.zip.so").asFile
+                target.parentFile.mkdirs()
+                // Install these shared objects once. CPython's runtime directory links to
+                // the installed copies so it does not also hold a compressed native bundle.
+                def libraries = [
+                    'libpython3.12.so.1.0', 'libcrypto.so.3', 'libssl.so.3',
+                    'libsqlite3.so.3.50.4', 'libc++_shared.so'
+                ] as Set
+                def modules = [:]
+                int removed = 0
+                new ZipFile(input).withCloseable { archive ->
+                    new ZipOutputStream(target).withCloseable { out ->
+                        out.setLevel(9)
+                        archive.entries.each { original ->
+                            String name = original.name
+                            // Static link input and CPython's own C test suite are never loaded by yt-dlp.
+                            if (name == 'usr/lib/quickjs/libquickjs.a' ||
+                                    name.startsWith('usr/lib/python3.12/lib-dynload/_test')) {
+                                removed++
+                                return
+                            }
+                            byte[] data = archive.getInputStream(original).withCloseable { it.bytes }
+                            if (name.startsWith("usr/lib/") && libraries.remove(name.substring(8))) {
+                                if (data.length < 4 || data[0] != 127 || data[1] != 69 || data[2] != 76 || data[3] != 70)
+                                    throw new GradleException("Expected an ELF library: $name")
+                                String installed = 'libshu_' + name.substring(8).replaceAll('[^A-Za-z0-9_]', '_') + '.so'
+                                new File(target.parentFile, installed).bytes = data
+                                return
+                            }
+                            if (name.startsWith('usr/lib/python3.12/') && name.endsWith('.py') &&
+                                    !name.contains('/site-packages/') && !name.contains('/_sysconfig')) {
+                                modules[name.substring('usr/lib/python3.12/'.length())] = data
+                                return
+                            }
+                            def entry = new ZipEntry(name)
+                            entry.unixMode = original.unixMode
+                            entry.time = original.time
+                            CompactPython.put(out, entry, data)
+                        }
+                    }
+                }
+                if (!libraries.isEmpty() || !removed || !modules.containsKey('encodings/__init__.py') || !variants.add(abi)) {
+                    throw new GradleException("Unexpected Python archive for $abi")
+                }
+                if (common.isEmpty()) common = modules
+                else if (common.keySet() != modules.keySet() ||
+                        modules.any { name, data -> !Arrays.equals((byte[]) common[name], (byte[]) data) }) {
+                    throw new GradleException("Python modules differ across ABIs")
+                }
+            }
+        }
+        if (variants.size() != 4) throw new GradleException("Missing Python runtime ABI")
+        new ZipOutputStream(destination).withCloseable { out ->
+            out.setLevel(9)
+            common.sort().each { name, data ->
+                def entry = new ZipEntry(name)
+                entry.time = 946684800000L
+                CompactPython.put(out, entry, data)
+            }
+        }
+    }
+}
+
+configurations {
+    pythonPayload {
+        canBeConsumed = false
+        transitive = false
+    }
+}
+def androidWrapper = "io.github.junkfood02.youtubedl-android:library:0.18.1"
+dependencies {
+    implementation androidWrapper
+    pythonPayload androidWrapper
+}
+def packRuntime = tasks.register("compactPython", CompactPython) {
+    sourceAar.set(layout.file(configurations.pythonPayload.elements.map { it.iterator().next().asFile }))
+    nativeDir.set(layout.buildDirectory.dir("generated/engine/jniLibs"))
+    assetDir.set(layout.buildDirectory.dir("generated/engine/assets"))
+}
+
+android.sourceSets.main.jniLibs.srcDir("src/mediaTools/jniLibs")
+// The project input wins over the dependency. release-assets verifies the contents in the APK.
+android.packagingOptions.jniLibs.pickFirsts.add("**/libpython.zip.so")
+android.packagingOptions.jniLibs.keepDebugSymbols.addAll(["**/libshu_*.so", "**/libpython.zip.so",
+                                                       "**/libffmpeg.so", "**/libffprobe.so"])
+androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    variant.sources.jniLibs.addGeneratedSourceDirectory(packRuntime, { it.nativeDir })
+    variant.sources.assets.addGeneratedSourceDirectory(packRuntime, { it.assetDir })
+}

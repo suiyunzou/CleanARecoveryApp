@@ -2,11 +2,16 @@ package com.example.cleanrecovery.recovery;
 
 import android.content.Context;
 
-import org.json.JSONArray;
+import android.util.AtomicFile;
+import android.util.JsonReader;
+import android.util.JsonToken;
+import android.util.JsonWriter;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-import java.io.ByteArrayOutputStream;
+import java.io.InputStreamReader;
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -60,72 +65,117 @@ public final class RecoveryResultsStore {
             int scanned,
             int found
     ) {
-        try {
-            JSONObject root = new JSONObject();
-            root.put("version", VERSION);
-            root.put("filter", state.getFilter().name());
-            root.put("scanType", type == null ? JSONObject.NULL : type.name());
-            root.put("scanAllMode", allTypes);
-            root.put("experimentalMode", experimental);
-            root.put("scannedCount", scanned);
-            root.put("foundCount", found);
+        write(context, snapshotOf(state, type, allTypes, experimental, scanned, found));
+    }
 
-            JSONArray array = new JSONArray();
-            for (RecoveryItem item : state.getAllItems()) {
-                JSONObject object = new JSONObject();
-                object.put("type", item.type.name());
-                object.put("name", item.name);
-                object.put("path", item.path);
-                object.put("size", item.size);
-                object.put("modifiedAt", item.modifiedAt);
-                object.put("width", item.width);
-                object.put("height", item.height);
-                object.put("suspectedDeleted", item.suspectedDeleted);
-                object.put("sourceKind", item.sourceKind.name());
-                object.put("recoverable", item.recoverable);
-                object.put("expiresAt", item.expiresAt);
-                array.put(object);
+    public static Snapshot snapshotOf(RecoveryState state, RecoveryType type, boolean allTypes,
+                                      boolean experimental, int scanned, int found) {
+        return new Snapshot(new ArrayList<>(state.getAllItems()), state.getFilter(), type,
+                allTypes, experimental, scanned, found);
+    }
+
+    private static final long MAX_BYTES = 64L * 1024 * 1024;
+
+    /** Retains the existing v1 document, writing one item at a time to a new file. */
+    public static synchronized boolean write(Context context, Snapshot snapshot) {
+        AtomicFile file = new AtomicFile(resultsFile(context));
+        FileOutputStream output = null;
+        try {
+            output = file.startWrite();
+            JsonWriter writer = new JsonWriter(new BufferedWriter(new OutputStreamWriter(output, StandardCharsets.UTF_8)));
+            writer.beginObject();
+            writer.name("version").value(VERSION);
+            writer.name("filter").value(snapshot.filter.name());
+            writer.name("scanType").value(snapshot.scanType == null ? null : snapshot.scanType.name());
+            writer.name("scanAllMode").value(snapshot.scanAllMode);
+            writer.name("experimentalMode").value(snapshot.experimentalMode);
+            writer.name("scannedCount").value(snapshot.scannedCount);
+            writer.name("foundCount").value(snapshot.foundCount);
+            writer.name("items").beginArray();
+            for (RecoveryItem item : snapshot.items) {
+                writer.beginObject();
+                writer.name("type").value(item.type.name());
+                writer.name("name").value(item.name);
+                writer.name("path").value(item.path);
+                writer.name("size").value(item.size);
+                writer.name("modifiedAt").value(item.modifiedAt);
+                writer.name("width").value(item.width);
+                writer.name("height").value(item.height);
+                writer.name("suspectedDeleted").value(item.suspectedDeleted);
+                writer.name("sourceKind").value(item.sourceKind.name());
+                if (item.sourceFilePath != null) writer.name("sourceFilePath").value(item.sourceFilePath);
+                if (item.expectedSha256 != null) writer.name("sha256").value(item.expectedSha256);
+                writer.name("recoverable").value(item.sourceEligible);
+                writer.name("expiresAt").value(item.expiresAt);
+                writer.endObject();
             }
-            root.put("items", array);
-            write(context, root);
-        } catch (JSONException | IOException exception) {
-            android.util.Log.w("RecoveryResultsStore", "Failed to save results: " + exception.getMessage());
+            writer.endArray().endObject();
+            writer.flush();
+            if (output.getChannel().size() > MAX_BYTES) throw new IOException("Snapshot size limit");
+            file.finishWrite(output);
+            return true;
+        } catch (RuntimeException | IOException failed) {
+            if (output != null) file.failWrite(output);
+            return false;
         }
     }
 
-    public static Snapshot read(Context context) {
-        File file = resultsFile(context);
-        if (!file.exists()) {
-            return null;
-        }
-        try {
-            JSONObject root = new JSONObject(readText(file));
-            JSONArray array = root.optJSONArray("items");
+    public static synchronized Snapshot read(Context context) {
+        AtomicFile file = new AtomicFile(resultsFile(context));
+        try (FileInputStream input = file.openRead();
+             JsonReader reader = new JsonReader(new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8)))) {
+            if (input.getChannel().size() > MAX_BYTES) return null;
             ArrayList<RecoveryItem> items = new ArrayList<>();
-            if (array != null) {
-                for (int i = 0; i < array.length(); i++) {
-                    JSONObject object = array.optJSONObject(i);
-                    if (object == null) {
-                        continue;
-                    }
-                    RecoveryItem item = itemFromJson(object);
-                    if (item != null) {
-                        items.add(item);
-                    }
+            JSONObject root = new JSONObject();
+            boolean sawItems = false;
+            reader.beginObject();
+            while (reader.hasNext()) {
+                String key = reader.nextName();
+                if (!"items".equals(key)) {
+                    readField(reader, key, root);
+                    continue;
                 }
+                if (sawItems) return null;
+                sawItems = true;
+                reader.beginArray();
+                while (reader.hasNext()) {
+                    if (items.size() >= RecoveryState.MAX_ITEMS) return null;
+                    JSONObject row = new JSONObject();
+                    reader.beginObject();
+                    while (reader.hasNext()) readField(reader, reader.nextName(), row);
+                    reader.endObject();
+                    RecoveryItem item = itemFromJson(row);
+                    if (item != null) items.add(RecoveryCopier.checked(context, item));
+                }
+                reader.endArray();
             }
-            return new Snapshot(
-                    items,
+            reader.endObject();
+            if (!sawItems || root.optInt("version", VERSION) != VERSION
+                    || reader.peek() != JsonToken.END_DOCUMENT) return null;
+            return new Snapshot(items,
                     parseFilter(root.optString("filter", RecoveryState.FilterMode.ALL.name())),
                     parseType(root.optString("scanType", "")),
                     root.optBoolean("scanAllMode", false),
                     root.optBoolean("experimentalMode", false),
                     root.optInt("scannedCount", 0),
-                    root.optInt("foundCount", items.size())
-            );
-        } catch (JSONException | IOException exception) {
-            android.util.Log.w("RecoveryResultsStore", "Failed to read results: " + exception.getMessage());
+                    root.optInt("foundCount", items.size()));
+        } catch (RuntimeException | JSONException | IOException failed) {
             return null;
+        }
+    }
+
+    private static void readField(JsonReader reader, String key, JSONObject fields)
+            throws IOException, JSONException {
+        if (fields.length() > 32) throw new IOException("Invalid field count");
+        switch (reader.peek()) {
+            case BOOLEAN: fields.put(key, reader.nextBoolean()); break;
+            case STRING:
+            case NUMBER:
+                String value = reader.nextString();
+                if (value.length() > 16384) throw new IOException("Invalid field length");
+                fields.put(key, value);
+                break;
+            default: reader.skipValue();
         }
     }
 
@@ -154,7 +204,9 @@ public final class RecoveryResultsStore {
                 object.optBoolean("suspectedDeleted", false),
                 sourceKind,
                 recoverable,
-                expiresAt
+                expiresAt,
+                object.optString("sourceFilePath", ""),
+                object.optString("sha256", "")
         );
     }
 
@@ -182,25 +234,6 @@ public final class RecoveryResultsStore {
             return RecoverySourceKind.valueOf(name);
         } catch (IllegalArgumentException exception) {
             return RecoverySourceKind.VISIBLE_SHARED_FILE;
-        }
-    }
-
-    private static void write(Context context, JSONObject root) throws IOException {
-        try (FileOutputStream output = new FileOutputStream(resultsFile(context));
-             OutputStreamWriter writer = new OutputStreamWriter(output, StandardCharsets.UTF_8)) {
-            writer.write(root.toString());
-        }
-    }
-
-    private static String readText(File file) throws IOException {
-        try (FileInputStream input = new FileInputStream(file);
-             ByteArrayOutputStream output = new ByteArrayOutputStream()) {
-            byte[] buffer = new byte[8192];
-            int read;
-            while ((read = input.read(buffer)) != -1) {
-                output.write(buffer, 0, read);
-            }
-            return output.toString(StandardCharsets.UTF_8.name());
         }
     }
 

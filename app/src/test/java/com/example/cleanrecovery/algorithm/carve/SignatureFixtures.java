@@ -1,5 +1,7 @@
 package com.example.cleanrecovery.algorithm.carve;
 
+import com.example.cleanrecovery.experiment.jpeg.JpegFixture;
+
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -14,9 +16,9 @@ public final class SignatureFixtures {
     private SignatureFixtures() {
     }
 
-    /** Minimal JPEG: SOI + EOI. */
-    public static byte[] jpeg() {
-        return new byte[] {(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xD9};
+    /** A complete 8x8 image, including frame, scan and entropy-coded data. */
+    public static byte[] jpeg() throws IOException {
+        return JpegFixture.image(0x3366ff);
     }
 
     /** Minimal valid PNG (1x1 IHDR + IEND). */

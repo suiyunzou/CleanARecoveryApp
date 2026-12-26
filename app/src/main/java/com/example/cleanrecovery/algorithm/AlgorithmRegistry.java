@@ -10,9 +10,13 @@ import java.util.Collections;
 import java.util.List;
 
 public final class AlgorithmRegistry {
-    private static final List<RecoveryAlgorithm> CATALOG = Collections.unmodifiableList(Arrays.asList(
-            new FileTreeVisibleAlgorithm(),
+    private AlgorithmRegistry() {
+    }
+
+    public static List<RecoveryAlgorithm> catalog() {
+        return Collections.unmodifiableList(Arrays.asList(
             new MediaStoreIndexTrashAlgorithm(),
+            new FileTreeVisibleAlgorithm(),
             new CacheProfileAlgorithm(),
             new JpegKnownBlobCarverAlgorithm(),
             new AccessibleSignatureSnifferAlgorithm(),
@@ -24,18 +28,12 @@ public final class AlgorithmRegistry {
             new LogEvidenceImportAlgorithm(),
             new OfflineF2fsImageAlgorithm(),
             new OfflineExt4JournalAlgorithm()
-    ));
-
-    private AlgorithmRegistry() {
-    }
-
-    public static List<RecoveryAlgorithm> catalog() {
-        return CATALOG;
+        ));
     }
 
     public static List<RecoveryAlgorithm> runnableForMode(ScanMode mode, RecoveryType type) {
         List<RecoveryAlgorithm> selected = new ArrayList<>();
-        for (RecoveryAlgorithm algorithm : CATALOG) {
+        for (RecoveryAlgorithm algorithm : catalog()) {
             if (!supportsType(algorithm, type)) {
                 continue;
             }
@@ -48,7 +46,7 @@ public final class AlgorithmRegistry {
     }
 
     public static RecoveryAlgorithm byId(String id) {
-        for (RecoveryAlgorithm algorithm : CATALOG) {
+        for (RecoveryAlgorithm algorithm : catalog()) {
             if (algorithm.id().equals(id)) {
                 return algorithm;
             }
@@ -80,6 +78,7 @@ public final class AlgorithmRegistry {
     }
 
     static boolean supportsType(RecoveryAlgorithm algorithm, RecoveryType type) {
+        if (type == null) return true;
         RecoveryType[] supported = algorithm.supportedTypes();
         for (RecoveryType candidate : supported) {
             if (candidate == type) {
@@ -90,6 +89,10 @@ public final class AlgorithmRegistry {
     }
 
     public static AlgorithmAvailability resolvedAvailability(RecoveryAlgorithm algorithm, AlgorithmContext context) {
+        if ((algorithm instanceof OfflineF2fsImageAlgorithm || algorithm instanceof OfflineExt4JournalAlgorithm)
+                && (context == null || !context.allowOffline)) {
+            return AlgorithmAvailability.disabled(com.example.cleanrecovery.R.string.alg_reason_offline_requires_root);
+        }
         AlgorithmAvailability availability = algorithm.availability(context);
         if (!availability.isRunnable()) {
             if (availability.getStatus() == AlgorithmAvailability.Status.REQUIRES_API

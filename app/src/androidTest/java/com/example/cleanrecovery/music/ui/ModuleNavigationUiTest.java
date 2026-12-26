@@ -29,7 +29,7 @@ public class ModuleNavigationUiTest {
         Map<String, ?> saved = startup.getAll(), oldHistory = history.getAll();
         Activity[] initial = new Activity[1];
         try {
-            startup.edit().clear().putBoolean("choice_made", true).putString("module", "home").commit();
+            startup.edit().putBoolean("choice_made", true).putString("module", "home").commit();
             ScanHistoryStore.setOnboardingComplete(c);
             initial[0] = instrumentation.startActivitySync(new Intent(c, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_MULTIPLE_TASK));
             main(() -> { initial[0].findViewById(com.example.cleanrecovery.R.id.home_panel).setTag("retained-page");
@@ -40,19 +40,17 @@ public class ModuleNavigationUiTest {
             assertEquals("music", AppStartup.module(c)); assertTrue(AppStartup.choiceMade(c));
             assertTrue(main(() -> resumed() instanceof MusicHomeActivity));
             tap("切换功能", true);
-            screenshot("module-switcher.png");
+            screenshot("module-drawer.png");
             tap("文件恢复", false);
             SystemClock.sleep(500);
             assertSame(initial[0], main(this::resumed));
             assertEquals("retained-page", main(() -> initial[0].findViewById(com.example.cleanrecovery.R.id.home_panel).getTag()));
             assertEquals("Switching must not change the default", "music", AppStartup.module(c));
             tap("切换功能", true);
-            tap("整理常用功能", false);
-            tap("收藏音乐", true);
-            assertTrue(startup.getStringSet("favorites", java.util.Collections.emptySet()).contains("music"));
-            tap("完成整理", false);
-            tap("关闭", false);
-            for (String destination : new String[]{"浏览器", "全网下载"}) {
+            tap("文件恢复", false);
+            SystemClock.sleep(350);
+            assertSame(initial[0], main(this::resumed));
+            for (String destination : new String[]{"浏览器", "视频下载", "设置"}) {
                 tap("切换功能", true); tap(destination, false); SystemClock.sleep(700);
                 assertNotSame(initial[0], main(this::resumed));
                 tap("切换功能", true); tap("文件恢复", false); SystemClock.sleep(400);

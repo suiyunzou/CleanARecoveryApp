@@ -88,9 +88,30 @@ public final class GitHubUpdates {
             if(size!=r.size||!hex(digest.digest()).equalsIgnoreCase(r.sha256))throw new IOException("安装包校验失败，请重试");
         }finally{c.disconnect();}
             validateApk(context,part,r.code);if(cancelled.get())throw new IOException("已取消下载");
-            File result=new File(dir,"update-"+r.code+".apk");if(result.exists()&&!result.delete())throw new IOException("无法替换缓存安装包");if(!part.renameTo(result))throw new IOException("无法保存安装包");ready=true;return result;
+            // A later request for the same version may select a different ABI or release asset.
+            File result = new File(dir, "update-" + r.code + "-" + r.sha256 + ".apk");
+            if (!part.renameTo(result)) throw new IOException("无法保存安装包");
+            ready = true;
+            return result;
         }finally{if(!ready)part.delete();}
     }
+    public static void verifyForInstall(Context context, File apk, Release selected) throws Exception {
+        if (apk == null || !apk.isFile() || apk.length() != selected.size)
+            throw new IOException("安装包已丢失或大小已变化，请重新下载");
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        try (InputStream in = new FileInputStream(apk)) {
+            byte[] data = new byte[64 * 1024];
+            int n;
+            while ((n = in.read(data)) != -1) {
+                if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException("已取消校验");
+                digest.update(data, 0, n);
+            }
+        }
+        if (!hex(digest.digest()).equalsIgnoreCase(selected.sha256))
+            throw new IOException("安装包内容已变化，请重新下载");
+        validateApk(context, apk, selected.code);
+    }
+
     public static void validateApk(Context context,File apk,long expected)throws Exception{
         PackageManager pm=context.getPackageManager();PackageInfo archive=pm.getPackageArchiveInfo(apk.getPath(),PackageManager.GET_SIGNATURES),installed=pm.getPackageInfo(context.getPackageName(),PackageManager.GET_SIGNATURES);
         if(archive==null||!context.getPackageName().equals(archive.packageName)||code(archive)!=expected||expected<=code(installed))throw new IOException("安装包名称或版本不匹配");

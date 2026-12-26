@@ -22,10 +22,6 @@ public final class SystemTrashScannerAlgorithm implements RecoveryAlgorithm {
     public static final String ID = "system_trash_scanner";
 
     private static final String[] TRASH_PATTERNS = {
-        "/.Trash/",
-        "/.trash/",
-        "/.recycle/",
-        "/.recycler/",
         "/DCIM/.trash/",
         "/Pictures/.trash/",
         "/Android/data/com.android.gallery3d/files/trash/",
@@ -65,48 +61,22 @@ public final class SystemTrashScannerAlgorithm implements RecoveryAlgorithm {
     @Override
     public void scan(AlgorithmContext context, AlgorithmCallback callback) {
         visitedDirs.clear();
-        File root = Environment.getExternalStorageDirectory();
         final int[] processed = {0};
-        scanDirectory(root, context, callback, processed);
-    }
-
-    private void scanDirectory(File dir, AlgorithmContext context, AlgorithmCallback callback, int[] processed) {
-        if (callback.isCancelled() || dir == null || !dir.exists() || !dir.canRead()) {
-            return;
-        }
-        String canon = canonicalPath(dir);
-        if (!visitedDirs.add(canon)) {
-            return;
-        }
-        File[] children = listFiles(dir);
-        if (children == null) {
-            return;
-        }
-        for (File child : children) {
-            if (callback.isCancelled()) {
-                return;
-            }
-            String childPath = canonicalPath(child);
-            if (child.isDirectory()) {
-                if (isTrashDirectory(childPath)) {
-                    walkTrashRecursively(child, context, callback, processed);
-                } else {
-                    scanDirectory(child, context, callback, processed);
+        for (File root : com.example.cleanrecovery.recovery.RecoveryScanner.readableStorageRoots()) {
+            for (String pattern : TRASH_PATTERNS) {
+                if (callback.isCancelled()) return;
+                File trash = new File(root, pattern.substring(1));
+                if (trash.isDirectory() && canonicalPath(trash).startsWith(canonicalPath(root) + File.separator)) {
+                    walkTrashRecursively(trash, context, callback, processed);
                 }
-            } else if (isTrashDirectory(canon)) {
-                processed[0]++;
-                if (processed[0] % 25 == 0) {
-                    callback.onProgress(processed[0], childPath);
-                }
-                emitTrashCandidate(child, childPath, context, callback);
             }
         }
+        callback.onProgress(processed[0], "");
     }
 
     private void walkTrashRecursively(File dir, AlgorithmContext context, AlgorithmCallback callback, int[] processed) {
-        if (callback.isCancelled()) {
-            return;
-        }
+        if (callback.isCancelled() || !visitedDirs.add(canonicalPath(dir))
+                || !isTrashDirectory(canonicalPath(dir))) return;
         File[] children = listFiles(dir);
         if (children == null) {
             return;
@@ -138,7 +108,7 @@ public final class SystemTrashScannerAlgorithm implements RecoveryAlgorithm {
         } catch (Exception ignored) {
         }
         RecoveryType fileType = probe != null ? probe.type : null;
-        if (fileType != null && fileType != context.type) {
+        if (fileType == null || (context.type != null && fileType != context.type)) {
             return;
         }
         String mime = probe != null ? probe.mimeDetected : "";
@@ -154,7 +124,8 @@ public final class SystemTrashScannerAlgorithm implements RecoveryAlgorithm {
     }
 
     static boolean isTrashDirectory(String normalizedPath) {
-        String p = normalizedPath.replace('\\', '/').toLowerCase(Locale.US);
+        String p = normalizedPath.replace('\\', '/').toLowerCase(Locale.US) + "/";
+        if (p.contains("/datarecovery/")) return false;
         for (String pattern : TRASH_PATTERNS) {
             if (p.contains(pattern.toLowerCase(Locale.US))) {
                 return true;

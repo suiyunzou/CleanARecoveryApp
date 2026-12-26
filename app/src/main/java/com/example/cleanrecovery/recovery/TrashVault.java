@@ -101,6 +101,73 @@ public final class TrashVault {
         return readManifest(context);
     }
 
+    /** Read-only inventory. Only actual children of the private directory are selectable.
+     * Old colliding keys or missing manifest rows are never treated as verified originals. */
+    public static final class SavedCopy {
+        public final String name;
+        public final boolean verified;
+        private final File file;
+        private final long length;
+        private final String hash;
+
+        private SavedCopy(File file, String hash, VaultEntry entry) {
+            this.file = file;
+            this.hash = hash;
+            this.length = file.length();
+            verified = entry != null && entry.size == length && hash.equalsIgnoreCase(entry.sha256);
+            name = verified && !entry.displayName.isEmpty() ? entry.displayName : file.getName();
+        }
+
+        public File export(Context context) throws IOException {
+            File vault = new File(context.getFilesDir().getCanonicalFile(), VAULT_DIR);
+            if (!file.getCanonicalFile().equals(file) || !vault.equals(file.getParentFile())
+                    || !file.isFile() || file.length() != length) throw new IOException("Copy changed");
+            File directory = com.example.cleanrecovery.util.PathManager.recoveredRoot();
+            File staging = File.createTempFile(".vault-", ".part", directory);
+            try {
+                if (!hash.equals(copyAndHash(new FileSource(file), staging)) || staging.length() != length) {
+                    throw new IOException("Copy changed");
+                }
+                String safe = new File(name).getName().replace('\\', '_');
+                File target = new File(directory, (verified ? "Copy-" : "Unverified-") + safe);
+                int suffix = 1;
+                while (target.exists()) target = new File(directory, "Copy-" + (suffix++) + "-" + safe);
+                com.example.cleanrecovery.util.NewFileCommit.publish(staging, target, length);
+                return target;
+            } finally {
+                if (staging.exists()) staging.delete();
+            }
+        }
+    }
+
+    public static synchronized List<SavedCopy> savedCopies(Context context) throws IOException {
+        List<SavedCopy> result = new ArrayList<>();
+        File vault = new File(context.getFilesDir().getCanonicalFile(), VAULT_DIR);
+        if (!vault.isDirectory() || !vault.equals(vault.getCanonicalFile())) return result;
+        File[] files = vault.listFiles();
+        if (files == null) throw new IOException("Cannot access saved copies");
+        java.util.Map<String, VaultEntry> records = new java.util.HashMap<>();
+        for (VaultEntry entry : readManifest(context)) {
+            records.put(entry.vaultFile, records.containsKey(entry.vaultFile) ? null : entry);
+        }
+        byte[] buffer = new byte[32768];
+        for (File file : files) {
+            if (!file.getName().endsWith(".bin") || !file.isFile() || file.length() == 0
+                    || !file.getCanonicalFile().equals(file)) continue;
+            try (InputStream input = new FileInputStream(file)) {
+                MessageDigest digest = MessageDigest.getInstance("SHA-256");
+                int n;
+                while ((n = input.read(buffer)) > 0) digest.update(buffer, 0, n);
+                StringBuilder hex = new StringBuilder();
+                for (byte part : digest.digest()) hex.append(String.format(Locale.US, "%02x", part));
+                result.add(new SavedCopy(file, hex.toString(), records.get(file.getName())));
+            } catch (java.security.NoSuchAlgorithmException impossible) {
+                throw new IOException(impossible);
+            }
+        }
+        return result;
+    }
+
     /** Restore every vaulted item to its original location. Returns success count. */
     public static synchronized int restoreAll(Context context) {
         List<VaultEntry> entries = readManifest(context);
@@ -433,11 +500,13 @@ public final class TrashVault {
         }
         try {
             StringBuilder builder = new StringBuilder();
-            try (FileInputStream input = new FileInputStream(file)) {
-                byte[] buffer = new byte[8192];
+            try (java.io.Reader input = new java.io.InputStreamReader(
+                    new FileInputStream(file), StandardCharsets.UTF_8)) {
+                char[] buffer = new char[4096];
                 int read;
-                while ((read = input.read(buffer)) >= 0) {
-                    builder.append(new String(buffer, 0, read, StandardCharsets.UTF_8));
+                while ((read = input.read(buffer)) > 0) {
+                    if (builder.length() + read > 8 * 1024 * 1024) return entries;
+                    builder.append(buffer, 0, read);
                 }
             }
             JSONObject root = new JSONObject(builder.toString());

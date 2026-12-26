@@ -11,17 +11,7 @@ import com.example.cleanrecovery.experiment.RecoveryCandidate;
 import java.io.File;
 import java.util.Locale;
 
-/**
- * Deep-validates video and audio candidates by decoding at least one frame
- * through FFmpeg.  This catches false positives from extension-only or
- * header-only matches: corrupt files, truncated downloads, misidentified
- * container types.
- *
- * Because FFmpeg decoding is expensive, this algorithm only probes
- * candidates whose path or MIME already suggests the requested type.
- * It is registered as an experimental-only algorithm so it never runs
- * during a default quick scan.
- */
+/** Android metadata inspection. The ID is retained for persisted algorithm histories. */
 public final class DeepValidationAlgorithm implements RecoveryAlgorithm {
     public static final String ID = "ffmpeg_deep_validation";
 
@@ -32,7 +22,7 @@ public final class DeepValidationAlgorithm implements RecoveryAlgorithm {
 
     @Override
     public int displayNameResId() {
-        return R.string.alg_ffmpeg_deep_validation;
+        return R.string.core_recovery_mediaMetadata;
     }
 
     @Override
@@ -42,33 +32,16 @@ public final class DeepValidationAlgorithm implements RecoveryAlgorithm {
 
     @Override
     public AlgorithmAvailability availability(AlgorithmContext context) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) {
-            return AlgorithmAvailability.requiresApi(Build.VERSION_CODES.LOLLIPOP);
-        }
-        if (!FfmpegDeepValidator.ensureLibrariesLoaded()) {
-            return AlgorithmAvailability.evidenceOnly(R.string.alg_ffmpeg_libs_missing);
-        }
         return AlgorithmAvailability.runnable();
     }
 
     @Override
     public void scan(AlgorithmContext context, AlgorithmCallback callback) {
-        if (!FfmpegDeepValidator.ensureLibrariesLoaded()) {
-            callback.onAlgorithmEvent(AlgorithmEvent.algorithmSkipped(
-                    ID, "native_libs_missing"));
-            return;
-        }
-        // Walk shared storage and re-validate every file that looks like
-        // video or audio.  This is a discoverer (not a post-filter) so it
-        // can emit candidates that earlier scanners flagged only by
-        // extension.
         java.io.File root = android.os.Environment.getExternalStorageDirectory();
         final int[] processed = {0};
         final java.util.Set<String> seen = new java.util.HashSet<>();
         walkAndValidate(root, context, callback, processed, seen);
-        ScanDiagnostics.algorithmEnd(
-                ID, context.type,
-                System.currentTimeMillis(), processed[0], 0, 0);
+        callback.onProgress(processed[0], "");
     }
 
     private void walkAndValidate(
@@ -77,7 +50,8 @@ public final class DeepValidationAlgorithm implements RecoveryAlgorithm {
             java.util.Set<String> seen) {
         if (callback.isCancelled() || dir == null || !dir.exists() || !dir.canRead()) return;
         String canon = canonical(dir);
-        if (!seen.add(canon)) return;
+        if (com.example.cleanrecovery.recovery.RecoveryScanner.isOutputDirectoryName(dir.getName())
+                || !seen.add(canon)) return;
         java.io.File[] children = dir.listFiles();
         if (children == null) return;
         for (java.io.File child : children) {
@@ -93,14 +67,16 @@ public final class DeepValidationAlgorithm implements RecoveryAlgorithm {
                 FfmpegDeepValidator.ProbeResult r = FfmpegDeepValidator.probe(
                         child.getAbsolutePath());
                 if (!r.valid) continue;
+                RecoveryType actual = r.width > 0 ? RecoveryType.VIDEO : RecoveryType.AUDIO;
+                if (context.type != null && context.type != actual) continue;
                 RecoveryCandidate c = new RecoveryCandidate.Builder()
                         .candidateId(child.getAbsolutePath())
-                        .sourceKind(convertType(context.type))
+                        .sourceKind(CandidateSourceKind.VISIBLE_SHARED_FILE)
                         .sourceUriOrPath(child.getAbsolutePath())
-                        .extractionMethod("ffmpeg_deep_validated")
+                        .extractionMethod("android_media_metadata")
                         .byteLength(child.length())
-                        .mimeDetected(mimeForType(context.type))
-                        .decodeStatus("FFMPEG_OK")
+                        .mimeDetected(actual == RecoveryType.VIDEO ? "video/*" : "audio/*")
+                        .decodeStatus(r.detail)
                         .width(r.width)
                         .height(r.height)
                         .build();
@@ -118,26 +94,11 @@ public final class DeepValidationAlgorithm implements RecoveryAlgorithm {
                 || n.endsWith(".amr");
     }
 
-    private static com.example.cleanrecovery.experiment.CandidateSourceKind convertType(
-            RecoveryType type) {
-        return type == RecoveryType.VIDEO
-                ? com.example.cleanrecovery.experiment.CandidateSourceKind.VISIBLE_SHARED_FILE
-                : com.example.cleanrecovery.experiment.CandidateSourceKind.VISIBLE_SHARED_FILE;
-    }
-
-    private static String mimeForType(RecoveryType type) {
-        return type == RecoveryType.VIDEO ? "video/mp4" : "audio/mpeg";
-    }
-
     private static String canonical(java.io.File f) {
         try { return f.getCanonicalPath(); } catch (Exception e) { return f.getAbsolutePath(); }
     }
 
-    /**
-     * Re-validate a single candidate that was found by another algorithm.
-     * Returns the same candidate if it passes FFmpeg decoding, or null
-     * if the file is corrupt / un-decodable.
-     */
+    /** Validate metadata against the requested track type without claiming a full decode. */
     public static RecoveryCandidate validate(RecoveryCandidate candidate) {
         if (candidate == null) return null;
         String path = candidate.sourceUriOrPath;
@@ -153,8 +114,6 @@ public final class DeepValidationAlgorithm implements RecoveryAlgorithm {
             return candidate;
         }
 
-        // Skip content:// URIs — we cannot pass them to FFmpeg's file
-        // I/O layer without a custom AVIO context.
         if (path.startsWith("content://")) {
             return candidate;
         }
@@ -163,10 +122,7 @@ public final class DeepValidationAlgorithm implements RecoveryAlgorithm {
         if (!file.isFile() || !file.canRead()) return candidate;
 
         FfmpegDeepValidator.ProbeResult result = FfmpegDeepValidator.probe(path);
-        if (!result.valid) {
-            ScanDiagnostics.debug("ffmpeg_reject path=" + path + " reason=" + result.detail);
-            return null;
-        }
+        if (!result.valid || ml.startsWith("video/") != (result.width > 0)) return null;
 
         // Enrich with real dimensions when available
         if (result.width > 0 && result.height > 0
@@ -175,12 +131,12 @@ public final class DeepValidationAlgorithm implements RecoveryAlgorithm {
                     .candidateId(candidate.candidateId)
                     .sourceKind(candidate.sourceKind)
                     .sourceUriOrPath(candidate.sourceUriOrPath)
-                    .extractionMethod(candidate.extractionMethod + "+ffmpeg_validated")
+                    .extractionMethod(candidate.extractionMethod + "+android_media_metadata")
                     .originalContainer(candidate.originalContainer)
                     .byteLength(candidate.byteLength)
                     .sha256(candidate.sha256)
                     .mimeDetected(candidate.mimeDetected)
-                    .decodeStatus("FFMPEG_OK")
+                    .decodeStatus(result.detail)
                     .width(result.width)
                     .height(result.height)
                     .label(candidate.label)

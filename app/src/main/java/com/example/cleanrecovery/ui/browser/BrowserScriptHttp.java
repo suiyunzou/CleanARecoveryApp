@@ -1,13 +1,10 @@
 package com.example.cleanrecovery.ui.browser;
 
-import com.example.cleanrecovery.proxy.ProxyEngine;
 import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
-import java.net.InetSocketAddress;
-import java.net.Proxy;
 import java.net.URL;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
@@ -20,27 +17,20 @@ import java.util.regex.Pattern;
 public final class BrowserScriptHttp {
     private BrowserScriptHttp() { }
 
-    public static Proxy currentProxy() throws IOException {
-        ProxyEngine engine = ProxyEngine.current();
-        if (engine == null || !engine.isRunning()) return Proxy.NO_PROXY;
-        if (engine.httpPort() <= 0) throw new IOException("Active proxy has no HTTP endpoint");
-        return new Proxy(Proxy.Type.HTTP, new InetSocketAddress(ProxyEngine.localHost(), engine.httpPort()));
+    public static JSONObject request(JSONObject details) throws Exception {
+        return request(details, connection -> {});
     }
 
-    public static JSONObject request(JSONObject details, Proxy proxy) throws Exception {
-        return request(details, proxy, connection -> {});
+    static JSONObject request(JSONObject details, java.util.function.Consumer<HttpURLConnection> opened) throws Exception {
+        return request(details, opened, (event,response) -> {});
     }
 
-    static JSONObject request(JSONObject details, Proxy proxy, java.util.function.Consumer<HttpURLConnection> opened) throws Exception {
-        return request(details, proxy, opened, (event,response) -> {});
-    }
-
-    static JSONObject request(JSONObject details, Proxy proxy, java.util.function.Consumer<HttpURLConnection> opened,
+    static JSONObject request(JSONObject details, java.util.function.Consumer<HttpURLConnection> opened,
                               java.util.function.BiConsumer<String,JSONObject> events) throws Exception {
         URL url = new URL(details.getString("url"));
         if (!"http".equals(url.getProtocol()) && !"https".equals(url.getProtocol()))
             throw new IOException("Only HTTP(S) script requests are supported");
-        HttpURLConnection connection = (HttpURLConnection) url.openConnection(proxy);
+        HttpURLConnection connection = (HttpURLConnection) url.openConnection();
         opened.accept(connection);
         int timeout = details.optInt("timeout", 30000);
         if (timeout < 0) throw new IllegalArgumentException("Negative request timeout");

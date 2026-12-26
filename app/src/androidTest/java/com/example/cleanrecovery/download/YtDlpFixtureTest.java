@@ -15,7 +15,57 @@ import static org.junit.Assert.*;
 
 /** Real Python, HTTP, yt-dlp and FFmpeg against synthetic media; no third-party login involved. */
 public class YtDlpFixtureTest {
-    private final Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+    private final Context context = new YtDlpFixtureContext();
+    private static long allocated(File item) throws Exception {
+        android.system.StructStat info = android.system.Os.lstat(item.getAbsolutePath());
+        long bytes = info.st_blocks * 512L;
+        if (android.system.OsConstants.S_ISDIR(info.st_mode)) {
+            File[] children = item.listFiles();
+            assertNotNull(children);
+            for (File child : children) bytes += allocated(child);
+        }
+        return bytes;
+    }
+
+    /** Android accounts for compiled code and all previous data of this UID, including tests. */
+    @Test public void reportInstalledStorage() throws Exception {
+        org.junit.Assume.assumeTrue(android.os.Build.VERSION.SDK_INT >= 26
+                && "true".equals(InstrumentationRegistry.getArguments().getString("isolatedS0")));
+        android.app.usage.StorageStats stats = context.getSystemService(android.app.usage.StorageStatsManager.class)
+                .queryStatsForUid(android.os.storage.StorageManager.UUID_DEFAULT, android.os.Process.myUid());
+        assertTrue(stats.getAppBytes() > 0);
+        android.util.Log.i("ShuFootprint", "codeBytes=" + stats.getAppBytes() + " dataBytes=" + stats.getDataBytes()
+                + " cacheBytes=" + stats.getCacheBytes() + " fixtureBytes=" + allocated(context.getNoBackupFilesDir()));
+    }
+
+    @Test public void packagedRuntimeCanRepairTheModuleArchive() throws Exception {
+        YtDlpEngine.init(context);
+        File root = context.getNoBackupFilesDir();
+        File python = new File(root, "youtubedl-android/packages/python");
+        File script = new File(root, "youtubedl-android/yt-dlp");
+        File plugins = new File(root, "download-plugins");
+        File archive = new File(python, "usr/lib/python312.zip");
+        assertTrue(archive.length() > 0);
+        try (RandomAccessFile file = new RandomAccessFile(archive, "rw")) {
+            int first = file.read();
+            file.seek(0);
+            file.write(first ^ 1);
+            YtDlpRuntime.prepare(context);
+            try (FileInputStream check = new FileInputStream(archive)) { assertEquals(first, check.read()); }
+        } finally {
+            YtDlpRuntime.prepare(context);
+        }
+        android.util.Log.i("ShuFootprint", "python=" + allocated(python) + " script=" + allocated(script)
+                + " plugins=" + allocated(plugins) + " apk=" + allocated(new File(context.getApplicationInfo().sourceDir))
+                + " native=" + allocated(new File(context.getApplicationInfo().nativeLibraryDir)));
+    }
+
+    @Test public void isolatedEngineRejectsOnlineUpdates() throws Exception {
+        try {
+            YtDlpEngine.update(context);
+            fail("No update request may leave an isolated fixture");
+        } catch (IOException expected) { assertTrue(expected.getMessage().contains("隔离")); }
+    }
     @Test public void mp4DownloadRetainsAudioVideoAndDuration() throws Exception { check("sample.mp4", true, true); }
     @Test public void mp3DownloadIsAudioOnly() throws Exception { check("sample.mp3", false, true); }
     @Test public void rawAacAudioRetainsFullAndroidPlaybackDuration() throws Exception { check("sample.aac", false, true); }
@@ -58,6 +108,8 @@ public class YtDlpFixtureTest {
                 assertMedia(saved, video, audio);
                 if (path.equals("stream.mpd")) assertTrue("DASH selection combines streams", choice.selector.contains("+bestaudio"));
                 assertTrue("Actually requested the fixture", fixture.requests.size() >= 2);
+                assertFalse("No authentication headers in public downloads", fixture.authHeader);
+                assertFalse("No session export", new File(work, "cookies.txt").exists());
             } finally { delete(work); }
         }
     }
@@ -92,16 +144,35 @@ public class YtDlpFixtureTest {
     }
 
     static final class Fixture implements AutoCloseable {
-        final ServerSocket server = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"));
+        final ServerSocket server;
         final ExecutorService threads = Executors.newCachedThreadPool();
         final List<String> requests = new CopyOnWriteArrayList<>();
         final AtomicBoolean stopped = new AtomicBoolean();
+        final Set<Socket> connections = Collections.newSetFromMap(new ConcurrentHashMap<>());
         volatile boolean slow;
+        volatile boolean authHeader;
         volatile boolean repairMissing;
-        Fixture() throws Exception {
+        volatile boolean failMp4;
+        Fixture() throws Exception { this(0); }
+        Fixture(int port) throws Exception {
+            server = new ServerSocket();
+            try {
+                server.setReuseAddress(true);
+                server.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 8);
+            } catch (IOException failure) {
+                server.close();
+                throw failure;
+            }
             threads.execute(() -> {
                 while (!stopped.get()) try {
-                    Socket socket = server.accept(); threads.execute(() -> serve(socket));
+                    Socket socket = server.accept();
+                    synchronized (this) {
+                        if (stopped.get()) { socket.close(); return; }
+                        connections.add(socket);
+                        threads.execute(() -> {
+                            try { serve(socket); } finally { connections.remove(socket); }
+                        });
+                    }
                 } catch (IOException ignored) { }
             });
         }
@@ -116,8 +187,10 @@ public class YtDlpFixtureTest {
                 while ((line = reader.readLine()) != null && !line.isEmpty()) {
                     int sep = line.indexOf(':'); if (sep > 0) headers.put(line.substring(0, sep).toLowerCase(Locale.ROOT), line.substring(sep + 1).trim());
                 }
+                if (headers.containsKey("cookie") || headers.containsKey("authorization")) authHeader = true;
                 requests.add(path + " " + headers.getOrDefault("range", ""));
                 if (repairMissing && path.equals("missing.mp4")) path = "sample.mp4";
+                if (failMp4 && path.equals("sample.mp4")) path = "missing.mp4";
                 if (!path.matches("[a-zA-Z0-9_.-]+")) { respond(socket, "404 Not Found", "text/plain", new byte[0], 0, false, false); return; }
                 byte[] data;
                 try (InputStream input = InstrumentationRegistry.getInstrumentation().getContext().getAssets().open("ytdlp/" + path);
@@ -141,7 +214,17 @@ public class YtDlpFixtureTest {
                 out.write(data, pos, Math.min(4096, data.length - pos)); out.flush(); if (throttle) Thread.sleep(100);
             }
         }
-        @Override public void close() throws Exception { stopped.set(true); server.close(); threads.shutdownNow(); }
+        @Override public void close() throws Exception {
+            synchronized (this) {
+                stopped.set(true);
+                try {
+                    server.close();
+                    for (Socket socket : connections) socket.close();
+                } finally { threads.shutdownNow(); }
+            }
+            if (!threads.awaitTermination(5, TimeUnit.SECONDS))
+                throw new IOException("Local download fixture did not stop");
+        }
     }
     static void delete(File file) { File[] children = file.listFiles(); if (children != null) for (File child : children) delete(child); file.delete(); }
 }

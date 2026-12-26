@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="core_music_effect_unavailable">当前版本不支持该音效，播放声音未改变。</string>
+    <string name="core_music_unavailable">暂不可用</string>
+    <string name="core_music_focus_busy">暂时无法播放，请稍后点播放重试。</string>
+    <string name="core_music_start_failed">无法开始播放，请重试。</string>
+    <string name="core_music_preference">在线音质偏好</string>
+    <string name="core_music_quality_set">下次在线播放优先请求%1$s，实际以可用音源为准。</string>
+    <string name="core_music_song_details">歌名：%1$s\n歌手：%2$s\n时长：%3$s\n在线音质偏好：%4$s</string>
+    <string name="core_music_sleep_pass">播完本轮后停止。单曲循环将临时按顺序播放，随机播放只走完本轮。</string>
+    <string name="core_music_kept_count">已保留 %1$d 条未删除的记录，请检查文件是否被更改或访问受限。</string>
+    <string name="core_music_save_directory">无法写入音乐目录，请检查文件访问权限。</string>
+    <string name="core_music_idle">未在播放</string>
+</resources>

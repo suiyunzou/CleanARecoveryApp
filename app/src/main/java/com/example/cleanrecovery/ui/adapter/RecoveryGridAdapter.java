@@ -32,6 +32,21 @@ public final class RecoveryGridAdapter extends RecyclerView.Adapter<RecoveryGrid
 
     private final Context context;
     private final List<RecoveryItem> items;
+    private static final int PAGE_SIZE = 100;
+    private int limit = PAGE_SIZE;
+
+    public void resetPage() {
+        limit = PAGE_SIZE;
+        notifyDataSetChanged();
+    }
+
+    public boolean showNextPage() {
+        int before = getItemCount();
+        if (before >= items.size()) return false;
+        limit += PAGE_SIZE;
+        notifyItemRangeInserted(before, getItemCount() - before);
+        return true;
+    }
     private final Listener listener;
 
     public RecoveryGridAdapter(Context context, List<RecoveryItem> items, Listener listener) {
@@ -66,7 +81,8 @@ public final class RecoveryGridAdapter extends RecyclerView.Adapter<RecoveryGrid
             holder.itemView.setAlpha(0.55f);
         } else {
             holder.itemView.setAlpha(1f);
-            holder.badgeView.setText(R.string.status_recoverable);
+            holder.badgeView.setText(com.example.cleanrecovery.recovery.MediaStoreTrashRestorer.isMediaStoreRestorable(item)
+                    ? R.string.core_recovery_restore : R.string.core_recovery_copy);
             holder.badgeView.setBackgroundResource(R.drawable.bg_badge_deleted);
             holder.badgeView.setTextColor(context.getResources().getColor(R.color.badge_deleted_text, context.getTheme()));
         }
@@ -81,7 +97,10 @@ public final class RecoveryGridAdapter extends RecyclerView.Adapter<RecoveryGrid
             listener.onSelectionChanged();
         });
         holder.itemView.setClickable(true);
-        holder.itemView.setOnClickListener(v -> listener.onItemClicked(item, holder.getBindingAdapterPosition()));
+        holder.itemView.setOnClickListener(v -> {
+            int index = holder.getBindingAdapterPosition();
+            if (index != RecyclerView.NO_POSITION) listener.onItemClicked(item, index);
+        });
         holder.itemView.setOnLongClickListener(v -> {
             int adapterPosition = holder.getBindingAdapterPosition();
             if (adapterPosition == RecyclerView.NO_POSITION) {
@@ -91,9 +110,15 @@ public final class RecoveryGridAdapter extends RecyclerView.Adapter<RecoveryGrid
         });
     }
 
+    @Override public void onViewRecycled(Holder holder) {
+        ThumbnailLoader.cancel(holder.thumbnailView);
+        holder.thumbnailView.setImageDrawable(null);
+        super.onViewRecycled(holder);
+    }
+
     @Override
     public int getItemCount() {
-        return items.size();
+        return Math.min(limit, items.size());
     }
 
     private static int placeholderFor(RecoveryType type) {
@@ -135,12 +160,13 @@ public final class RecoveryGridAdapter extends RecyclerView.Adapter<RecoveryGrid
             case LOG_EVIDENCE_ONLY:
                 return context.getString(R.string.results_source_log_evidence);
             case OFFLINE_CARVE:
-                return context.getString(R.string.results_source_offline_carve);
+                return context.getString(R.string.core_recovery_fragment);
             case GENERIC_THUMBNAIL:
             case OEM_GALLERY_CACHE:
             case KNOWN_CACHE_BLOB:
+                return context.getString(R.string.core_recovery_derivative);
             case CARVED_FROM_KNOWN_BLOB:
-                return context.getString(R.string.results_source_cache);
+                return context.getString(R.string.core_recovery_slice);
             case ACCESSIBLE_SIGNATURE_MATCH:
                 return context.getString(R.string.results_source_signature);
             case VISIBLE_SHARED_FILE:

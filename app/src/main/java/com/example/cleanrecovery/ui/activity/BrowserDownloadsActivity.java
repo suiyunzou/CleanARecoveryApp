@@ -32,7 +32,7 @@ import com.example.cleanrecovery.ui.widget.GlassToast;
 import androidx.core.content.FileProvider;
 
 import com.example.cleanrecovery.R;
-import com.example.cleanrecovery.background.BackgroundDownloadService;
+import com.example.cleanrecovery.ui.browser.BrowserFileDownloads;
 import com.example.cleanrecovery.background.DownloadQueueManager;
 import com.example.cleanrecovery.background.DownloadTaskDbHelper;
 import com.example.cleanrecovery.ui.widget.SystemUiHelper;
@@ -82,15 +82,6 @@ public final class BrowserDownloadsActivity extends Activity {
         SystemUiHelper.apply(this);
         setContentView(R.layout.activity_browser_downloads);
         db = DownloadTaskDbHelper.getInstance(this);
-        // 进程重建可能直接恢复下载页，不能依赖先创建浏览器页来续跑已有任务。
-        try {
-            if (!db.getRestorableTasks().isEmpty()) {
-                startService(new Intent(this, BackgroundDownloadService.class));
-            }
-        } catch (Exception e) {
-            android.util.Log.w("BrowserDownloads", "后台下载服务启动失败: " + e.getMessage());
-        }
-
         findViewById(R.id.dl_back).setOnClickListener(v -> finish());
         EditText search = findViewById(R.id.dl_search);
         search.addTextChangedListener(new TextWatcher() {
@@ -140,12 +131,17 @@ public final class BrowserDownloadsActivity extends Activity {
             Object item = listItems.get(pos);
             if (!(item instanceof DownloadTaskDbHelper.DownloadRow)) return false;
             DownloadTaskDbHelper.DownloadRow row = (DownloadTaskDbHelper.DownloadRow) item;
+            if (row.running()) {
+                openRow(row);
+                return true;
+            }
             new ViaDialogBuilder(this)
-                    .setTitle(R.string.via_dl_delete_confirm)
+                    .setTitle("删除下载记录？文件将保留")
                     .setMessage(row.fileName)
                     .setPositiveButton(android.R.string.ok, (d, w) -> {
-                        db.deleteRow(row.id);
-                        GlassToast.makeText(this, R.string.via_dl_deleted, GlassToast.LENGTH_SHORT).show();
+                        int removed = db.deleteRow(row.id);
+                        GlassToast.makeText(this, removed > 0 ? "已删除记录" : "记录未删除，请先确认任务状态",
+                                GlassToast.LENGTH_SHORT).show();
                         refresh();
                     })
                     .setNegativeButton(android.R.string.cancel, null)
@@ -194,14 +190,7 @@ public final class BrowserDownloadsActivity extends Activity {
                     }
                     if (!url.matches("(?i)^[a-z][a-z0-9+.-]*://.*")) url = "https://" + url;
                     String name = nameInput.getText().toString().trim();
-                    DownloadQueueManager queue = DownloadQueueManager.getInstance();
-                    queue.init(this);
-                    com.example.cleanrecovery.ui.browser.BrowserPrefs browserPrefs = new com.example.cleanrecovery.ui.browser.BrowserPrefs(this);
-                    java.util.Map<String, String> headers = java.util.Collections.singletonMap("User-Agent",
-                            browserPrefs.getEffectiveUserAgent(false, "", android.webkit.WebSettings.getDefaultUserAgent(this)));
-                    int id = queue.enqueue(url, null, null, null, name.isEmpty() ? null : name, headers);
-                    if (id >= 0) startService(new Intent(this, BackgroundDownloadService.class));
-                    GlassToast.makeText(this, R.string.via_sniffer_download_started, GlassToast.LENGTH_SHORT).show();
+                    BrowserFileDownloads.enqueue(this, url, name, null, null, null, null, false);
                     refresh();
                 })
                 .setNegativeButton(R.string.via_cancel, null)
@@ -344,6 +333,7 @@ public final class BrowserDownloadsActivity extends Activity {
     }
 
     private String subtitle(DownloadTaskDbHelper.DownloadRow r) {
+        if (r.needsHlsChoice) return r.errorMessage;
         switch (r.status == null ? "" : r.status) {
             case "RUNNING": {
                 String done = humanBytes(r.downloaded);
@@ -355,6 +345,7 @@ public final class BrowserDownloadsActivity extends Activity {
                 if (r.downloaded > 0) return getString(R.string.via_dl_running_no_total, done);
                 return getString(R.string.via_dl_pending);
             }
+            case "PAUSED": return "已暂停，点按继续";
             case "PENDING":
                 return getString(R.string.via_dl_pending);
             case "FAILED":
@@ -386,9 +377,52 @@ public final class BrowserDownloadsActivity extends Activity {
     }
 
     private void openRow(DownloadTaskDbHelper.DownloadRow r) {
+        if (r.needsHlsChoice) {
+            new ViaDialogBuilder(this).setTitle("选择保存内容")
+                    .setMessage("这条旧记录可能是视频播放清单。转到视频下载可以重新选档，另存清单只保存地址列表。原任务会继续保留。")
+                    .setPositiveButton("转到视频下载", (dialog, which) -> BrowserFileDownloads.video(this, r.url))
+                    .setNeutralButton("另存清单", (dialog, which) -> BrowserFileDownloads.confirm(
+                            this, r.url, null, null, null, "application/vnd.apple.mpegurl", -1, r.pageTitle))
+                    .setNegativeButton(android.R.string.cancel, null).show();
+            return;
+        }
         if (r.running()) {
-            GlassToast.makeText(this, getString(R.string.via_dl_running_no_total,
-                    humanBytes(r.downloaded)), GlassToast.LENGTH_SHORT).show();
+            if (r.systemId > 0) {
+                // The system manager can also delete completed files. Leave the final choice to its UI.
+                try {
+                    startActivity(new Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS));
+                } catch (android.content.ActivityNotFoundException e) {
+                    GlassToast.makeText(this, "请从系统下载通知管理该任务", GlassToast.LENGTH_SHORT).show();
+                }
+                return;
+            }
+            new ViaDialogBuilder(this).setTitle("取消下载？")
+                    .setMessage(r.fileName)
+                    .setNegativeButton("保留任务", null)
+                    .setPositiveButton("取消下载", (dialog, which) -> {
+                        DownloadQueueManager queue = DownloadQueueManager.getInstance();
+                        queue.init(this);
+                        boolean accepted = queue.cancel(r.id);
+                        GlassToast.makeText(this, accepted ? "已请求取消" : "任务状态已改变，请刷新后重试",
+                                GlassToast.LENGTH_SHORT).show();
+                        refresh();
+                    }).show();
+            return;
+        }
+        if ("PAUSED".equals(r.status) || "FAILED".equals(r.status)) {
+            new ViaDialogBuilder(this).setTitle("重新开始下载？")
+                    .setMessage(r.fileName + (android.text.TextUtils.isEmpty(r.directory) ? "" : "\n" + r.directory))
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .setPositiveButton("继续", (dialog, which) -> {
+                        if (r.systemId > 0) BrowserFileDownloads.confirm(this, r.url, null, null, null,
+                                r.mimeType, r.totalSize, r.pageTitle);
+                        else BrowserFileDownloads.resume(this, r.id);
+                        refresh();
+                    }).show();
+            return;
+        }
+        if ("CANCELLED".equals(r.status)) {
+            GlassToast.makeText(this, "该下载已取消", GlassToast.LENGTH_SHORT).show();
             return;
         }
         if (r.resultPath == null || r.resultPath.isEmpty()) {

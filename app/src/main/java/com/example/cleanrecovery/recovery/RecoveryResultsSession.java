@@ -102,19 +102,7 @@ public final class RecoveryResultsSession {
     private static List<RecoveryItem> copyItems(List<RecoveryItem> source) {
         ArrayList<RecoveryItem> copies = new ArrayList<>(source.size());
         for (RecoveryItem item : source) {
-            copies.add(new RecoveryItem(
-                    item.type,
-                    item.name,
-                    item.path,
-                    item.size,
-                    item.modifiedAt,
-                    item.width,
-                    item.height,
-                    item.suspectedDeleted,
-                    item.sourceKind,
-                    item.recoverable,
-                    item.expiresAt
-            ));
+            copies.add(new RecoveryItem(item, item.recoverable));
             copies.get(copies.size() - 1).selected = item.selected;
         }
         return copies;

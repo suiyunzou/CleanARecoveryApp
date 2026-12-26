@@ -6,6 +6,7 @@ import com.example.cleanrecovery.recovery.RecoveryCopier;
 import com.example.cleanrecovery.recovery.RecoveryItem;
 import com.example.cleanrecovery.recovery.RecoveryOutputPaths;
 import com.example.cleanrecovery.recovery.RecoveryType;
+import com.example.cleanrecovery.recovery.RecoverySourceKind;
 import com.example.cleanrecovery.ui.widget.SystemUiHelper;
 
 import android.app.Activity;
@@ -57,6 +58,9 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public final class PreviewActivity extends Activity {
+    static final String EXTRA_SOURCE_KIND = "com.example.cleanrecovery.extra.SOURCE_KIND";
+    static final String EXTRA_EXPECTED_LENGTH = "com.example.cleanrecovery.extra.EXPECTED_LENGTH";
+    static final String EXTRA_CAN_RECOVER = "com.example.cleanrecovery.extra.CAN_RECOVER";
     public static final String EXTRA_PATH = "com.example.cleanrecovery.extra.PATH";
     public static final String EXTRA_NAME = "com.example.cleanrecovery.extra.NAME";
     public static final String EXTRA_TYPE = "com.example.cleanrecovery.extra.TYPE";
@@ -73,7 +77,9 @@ public final class PreviewActivity extends Activity {
     private static final int GESTURE_ZONE_CENTER = 2;
     private static final int GESTURE_ZONE_RIGHT = 3;
     private static final float FAST_PLAYBACK_SPEED = 2.0f;
-    private static final String PREVIEW_CACHE_DIR = "preview_sources";
+    static final String EXTRA_SESSION = "com.example.cleanrecovery.extra.PREVIEW_SESSION";
+    private java.util.concurrent.Future<?> decodeTask;
+    private boolean resumed;
 
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final Runnable hideOverlayRunnable = new Runnable() {
@@ -148,9 +154,15 @@ public final class PreviewActivity extends Activity {
         super.onBackPressed();
     }
 
+    @Override protected void onResume() {
+        super.onResume();
+        resumed = true;
+    }
+
     @Override
     protected void onPause() {
-        if (mediaPlayer != null && mediaPlayer.isPlaying()) {
+        resumed = false;
+        if (mediaPlayer != null && mediaPrepared && mediaPlayer.isPlaying()) {
             stopFastPlayback();
             mediaPlayer.pause();
             updatePlaybackState(false);
@@ -160,6 +172,7 @@ public final class PreviewActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (decodeTask != null) decodeTask.cancel(true);
         uiHandler.removeCallbacksAndMessages(null);
         if (videoFullscreen) {
             setRequestedOrientation(originalRequestedOrientation);
@@ -234,34 +247,49 @@ public final class PreviewActivity extends Activity {
         currentItemIsMedia = false;
         immersivePreview = false;
         setVideoFullscreen(false);
-        RecoveryItem intentItem = itemFromIntent();
-        singleItemPreview = intentItem != null;
-        if (singleItemPreview) {
-            PreviewSession.clear();
-            currentItem = intentItem;
-        } else {
-            currentItem = PreviewSession.currentItem();
-        }
+        if (decodeTask != null) decodeTask.cancel(true);
+        String session = getIntent().getStringExtra(EXTRA_SESSION);
+        singleItemPreview = session == null;
+        currentItem = singleItemPreview ? itemFromIntent()
+                : PreviewSession.matches(session) ? PreviewSession.currentItem() : null;
         if (currentItem == null) {
             finish();
             return;
         }
 
+        previewRecoverButton.setEnabled(false);
+        boolean restore = com.example.cleanrecovery.recovery.MediaStoreTrashRestorer.isMediaStoreRestorable(currentItem);
+        previewRecoverButton.setText(restore ? R.string.core_recovery_restore : R.string.core_recovery_copy);
         bindNavigationState();
-        currentFile = previewFileFor(currentItem);
+        currentFile = currentItem.asFile();
         previewFileName.setText(currentItem.name);
-        previewMeta.setText(buildMeta(currentItem, currentFile));
-        setRecoverability(R.string.preview_recoverability_readable);
+        previewMeta.setText(buildMeta(currentItem, null));
         resetPlaybackControls();
+        setPlaybackChromeVisible(false);
+        setRecoverability(R.string.core_recovery_reading);
+        final RecoveryItem source = currentItem;
+        decodeTask = DECODE_EXECUTOR.submit(() -> {
+            RecoveryItem verified = RecoveryCopier.checked(getApplicationContext(), source);
+            boolean available = verified.recoverable;
+            if (Thread.currentThread().isInterrupted()) return;
+            runOnUiThread(() -> {
+                if (!isFinishing() && !isDestroyed() && source == currentItem) {
+                    currentItem = verified;
+                    renderReadable(available);
+                }
+            });
+        });
+    }
 
-        if (!currentFile.exists() || !currentFile.canRead()) {
+    private void renderReadable(boolean available) {
+        if (!available) {
             setRecoverability(R.string.preview_recoverability_unreadable);
-            setPlaybackChromeVisible(false);
             addMessage(getString(R.string.preview_missing));
             showOverlay(false);
             return;
         }
-
+        previewRecoverButton.setEnabled(singleItemPreview || currentItem == PreviewSession.currentItem());
+        setRecoverability(R.string.preview_recoverability_readable);
         if (currentItem.type == RecoveryType.IMAGE) {
             immersivePreview = true;
             setPlaybackChromeVisible(false);
@@ -297,9 +325,7 @@ public final class PreviewActivity extends Activity {
     }
 
     private void movePreviewBy(int delta) {
-        if (singleItemPreview) {
-            return;
-        }
+        if (singleItemPreview || !PreviewSession.matches(getIntent().getStringExtra(EXTRA_SESSION))) return;
         if (PreviewSession.moveBy(delta)) {
             renderCurrentItem();
         }
@@ -322,6 +348,16 @@ public final class PreviewActivity extends Activity {
         }
         RecoveryType type = parseType(typeName, path, getIntent().getType());
         File file = new File(path);
+        if (getIntent().hasExtra(EXTRA_SOURCE_KIND)) {
+            RecoverySourceKind kind;
+            try {
+                kind = RecoverySourceKind.valueOf(getIntent().getStringExtra(EXTRA_SOURCE_KIND));
+            } catch (IllegalArgumentException | NullPointerException invalid) {
+                return null;
+            }
+            return new RecoveryItem(type, name, path, getIntent().getLongExtra(EXTRA_EXPECTED_LENGTH, -1),
+                    0, 0, 0, suspectedDeleted, kind, getIntent().getBooleanExtra(EXTRA_CAN_RECOVER, false), 0);
+        }
         long size = file.exists() ? file.length() : queryContentSize(data);
         long modified = file.exists() ? file.lastModified() : 0L;
         return new RecoveryItem(type, name, path, size, modified, 0, 0, suspectedDeleted);
@@ -329,7 +365,13 @@ public final class PreviewActivity extends Activity {
 
     private void recoverCurrentItem() {
         final RecoveryItem item = currentItem != null ? currentItem : itemFromIntent();
-        if (item == null) {
+        if (item == null || !item.recoverable) {
+            return;
+        }
+        if (!singleItemPreview) {
+            if (item != PreviewSession.currentItem() || !PreviewSession.matches(getIntent().getStringExtra(EXTRA_SESSION))) return;
+            setResult(RESULT_OK, new Intent().putExtra(EXTRA_SESSION, PreviewSession.id()));
+            finish();
             return;
         }
         previewRecoverButton.setEnabled(false);
@@ -351,6 +393,7 @@ public final class PreviewActivity extends Activity {
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
+                        if (isDestroyed() || isFinishing() || item != currentItem) return;
                         previewRecoverButton.setEnabled(true);
                         Intent intent = new Intent(PreviewActivity.this, RecoverCompleteActivity.class);
                         intent.putExtra(RecoverCompleteActivity.EXTRA_SUCCESS, finalSuccess);
@@ -401,7 +444,9 @@ public final class PreviewActivity extends Activity {
                 + getString(R.string.file_browser_detail_size) + ": " + formatSize(size) + "\n"
                 + getString(R.string.file_browser_detail_modified) + ": " + modified + "\n"
                 + getString(R.string.preview_detail_status) + ": "
-                + getString(currentItem.suspectedDeleted ? R.string.status_deleted : R.string.status_existing) + "\n"
+                + getString(!currentItem.recoverable ? R.string.core_recovery_clue
+                        : com.example.cleanrecovery.recovery.MediaStoreTrashRestorer.isMediaStoreRestorable(currentItem)
+                        ? R.string.core_recovery_original : R.string.core_recovery_copy) + "\n"
                 + getString(R.string.file_browser_detail_path) + ":\n" + currentItem.path;
         new AlertDialog.Builder(this)
                 .setTitle(R.string.preview_details)
@@ -435,15 +480,15 @@ public final class PreviewActivity extends Activity {
                 FrameLayout.LayoutParams.MATCH_PARENT
         ));
         bindImageGestures(imageView);
-        final File source = file;
-        DECODE_EXECUTOR.execute(new Runnable() {
+        final RecoveryItem source = currentItem;
+        decodeTask = DECODE_EXECUTOR.submit(new Runnable() {
             @Override
             public void run() {
                 final Bitmap bitmap = decodeSampledBitmap(source);
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
-                        if (isFinishing() || !source.equals(currentFile)) {
+                        if (isFinishing() || isDestroyed() || source != currentItem) {
                             return;
                         }
                         if (bitmap != null) {
@@ -461,25 +506,22 @@ public final class PreviewActivity extends Activity {
     }
 
     /** Bounds-first sampled decode so huge camera photos cannot OOM the UI. */
-    private Bitmap decodeSampledBitmap(File file) {
+    private Bitmap decodeSampledBitmap(RecoveryItem item) {
         BitmapFactory.Options bounds = new BitmapFactory.Options();
         bounds.inJustDecodeBounds = true;
-        BitmapFactory.decodeFile(file.getAbsolutePath(), bounds);
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+        try (InputStream input = RecoveryCopier.openReadable(this, item)) {
+            BitmapFactory.decodeStream(input, null, bounds);
+        } catch (Exception error) {
             return null;
         }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0 || Thread.currentThread().isInterrupted()) return null;
         BitmapFactory.Options options = new BitmapFactory.Options();
         options.inSampleSize = computeImageSampleSize(bounds.outWidth, bounds.outHeight);
         options.inPreferredConfig = Bitmap.Config.RGB_565;
-        try {
-            return BitmapFactory.decodeFile(file.getAbsolutePath(), options);
-        } catch (OutOfMemoryError error) {
-            options.inSampleSize *= 4;
-            try {
-                return BitmapFactory.decodeFile(file.getAbsolutePath(), options);
-            } catch (OutOfMemoryError ignored) {
-                return null;
-            }
+        try (InputStream input = RecoveryCopier.openReadable(this, item)) {
+            return BitmapFactory.decodeStream(input, null, options);
+        } catch (Exception | OutOfMemoryError error) {
+            return null;
         }
     }
 
@@ -531,13 +573,9 @@ public final class PreviewActivity extends Activity {
         previewFrame.setBackgroundColor(getResources().getColor(R.color.preview_backdrop, getTheme()));
         final ImageView posterView = new ImageView(this);
         posterView.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        Bitmap poster = readVideoFrame(file);
-        if (poster != null) {
-            posterView.setImageBitmap(poster);
-        } else {
-            posterView.setImageResource(R.drawable.ic_type_video);
-            posterView.setPadding(dp(96), dp(96), dp(96), dp(96));
-        }
+        posterView.setImageResource(R.drawable.ic_type_video);
+        posterView.setPadding(dp(96), dp(96), dp(96), dp(96));
+        final RecoveryItem source = currentItem;
         previewFrame.addView(posterView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -559,6 +597,7 @@ public final class PreviewActivity extends Activity {
         textureView.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
             @Override
             public void onSurfaceTextureAvailable(SurfaceTexture surfaceTexture, int width, int height) {
+                if (currentItem != source || isDestroyed()) return;
                 mediaSurface = new Surface(surfaceTexture);
                 prepareVideoPlayer(file, textureView, posterView);
             }
@@ -572,7 +611,7 @@ public final class PreviewActivity extends Activity {
 
             @Override
             public boolean onSurfaceTextureDestroyed(SurfaceTexture surfaceTexture) {
-                releasePlayer();
+                if (currentItem == source) releasePlayer();
                 return true;
             }
 
@@ -778,7 +817,8 @@ public final class PreviewActivity extends Activity {
 
         mediaPlayer = new MediaPlayer();
         try {
-            mediaPlayer.setDataSource(file.getAbsolutePath());
+            if (currentItem.path.startsWith("content://")) mediaPlayer.setDataSource(this, Uri.parse(currentItem.path));
+            else mediaPlayer.setDataSource(file.getAbsolutePath());
             mediaPlayer.setSurface(mediaSurface);
         } catch (Exception exception) {
             showPlaybackError();
@@ -811,7 +851,8 @@ public final class PreviewActivity extends Activity {
         setPlaybackEnabled(false);
         mediaPlayer = new MediaPlayer();
         try {
-            mediaPlayer.setDataSource(file.getAbsolutePath());
+            if (currentItem.path.startsWith("content://")) mediaPlayer.setDataSource(this, Uri.parse(currentItem.path));
+            else mediaPlayer.setDataSource(file.getAbsolutePath());
         } catch (Exception exception) {
             showPlaybackError();
             return;
@@ -828,6 +869,7 @@ public final class PreviewActivity extends Activity {
         mediaPlayer.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
             @Override
             public void onPrepared(MediaPlayer mp) {
+                if (mp != mediaPlayer || isDestroyed()) return;
                 mediaPrepared = true;
                 mp.setLooping(false);
                 setPlaybackEnabled(true);
@@ -835,9 +877,9 @@ public final class PreviewActivity extends Activity {
                 if (onPreparedExtra != null) {
                     onPreparedExtra.run();
                 }
-                mp.start();
+                if (resumed) mp.start();
                 updateProgress();
-                updatePlaybackState(true);
+                updatePlaybackState(resumed);
             }
         });
         mediaPlayer.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
@@ -1126,25 +1168,28 @@ public final class PreviewActivity extends Activity {
         textureView.setTransform(matrix);
     }
 
-    private Bitmap readVideoFrame(File file) {
-        MediaMetadataRetriever retriever = new MediaMetadataRetriever();
-        try {
-            retriever.setDataSource(file.getAbsolutePath());
-            return retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
-        } catch (RuntimeException exception) {
-            return null;
-        } finally {
-            try {
-                retriever.release();
-            } catch (Exception ignored) {
-            }
-        }
-    }
-
     private void addDocumentPreview(File file) {
         ScrollView scrollView = new ScrollView(this);
         TextView message = new TextView(this);
         message.setText(R.string.preview_document_message);
+        final RecoveryItem item = currentItem;
+        String lower = item.name.toLowerCase(Locale.ROOT);
+        if (lower.matches(".*\\.(txt|csv|md|log|json|xml|srt|html?)$")) {
+            decodeTask = DECODE_EXECUTOR.submit(() -> {
+                try (InputStream input = RecoveryCopier.openReadable(this, item);
+                     java.io.Reader reader = new java.io.InputStreamReader(input, java.nio.charset.StandardCharsets.UTF_8)) {
+                    char[] head = new char[8192];
+                    int count = reader.read(head);
+                    if (count <= 0) return;
+                    String text = new String(head, 0, count);
+                    runOnUiThread(() -> {
+                        if (!isDestroyed() && currentItem == item) message.setText(text);
+                    });
+                } catch (Exception unavailable) {
+                    // Keep the file details visible when the provider revokes access.
+                }
+            });
+        }
         message.setTextColor(getResources().getColor(R.color.text_on_primary, getTheme()));
         message.setPadding(dp(16), dp(16), dp(16), dp(16));
         scrollView.addView(message);
@@ -1164,58 +1209,6 @@ public final class PreviewActivity extends Activity {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
         contentHost.setOnClickListener(v -> showOverlay(false));
-    }
-
-    private File previewFileFor(RecoveryItem item) {
-        if (item == null || item.path == null) {
-            return new File(getCacheDir(), "missing_preview_source");
-        }
-        if (item.path.startsWith("content://")) {
-            try {
-                return cacheContentUri(Uri.parse(item.path), item.name);
-            } catch (IOException exception) {
-                return new File(getCacheDir(), "missing_preview_source");
-            }
-        }
-        return item.asFile();
-    }
-
-    private File cacheContentUri(Uri uri, String name) throws IOException {
-        File directory = new File(getCacheDir(), PREVIEW_CACHE_DIR);
-        if (!directory.exists() && !directory.mkdirs()) {
-            throw new IOException("Cannot create preview cache: " + directory.getAbsolutePath());
-        }
-        clearDirectory(directory);
-        File destination = new File(directory, sanitizeFileName(name));
-        try (InputStream input = getContentResolver().openInputStream(uri);
-             OutputStream output = new FileOutputStream(destination)) {
-            if (input == null) {
-                throw new IOException("Cannot open content URI: " + uri);
-            }
-            byte[] buffer = new byte[8192];
-            int read;
-            while ((read = input.read(buffer)) >= 0) {
-                output.write(buffer, 0, read);
-            }
-        }
-        return destination;
-    }
-
-    private void clearDirectory(File directory) {
-        File[] files = directory.listFiles();
-        if (files == null) {
-            return;
-        }
-        for (File file : files) {
-            if (file.isFile()) {
-                file.delete();
-            }
-        }
-    }
-
-    private String sanitizeFileName(String name) {
-        String fallback = (name == null || name.trim().isEmpty()) ? "preview_source" : name.trim();
-        return fallback.replaceAll("[\\\\/:*?\"<>|]", "_");
     }
 
     private String displayNameFor(String path, Uri data) {

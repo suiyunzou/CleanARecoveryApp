@@ -5,5 +5,5 @@
     <string name="app_about_features">Features</string>
     <string name="app_about_updates">Version updates</string>
     <string name="app_about_no_browser">No browser is available to open the releases page.</string>
-    <string name="app_about_features_body">Music\nSearch and play music, and manage your playlists.\n\nBrowsing\nBrowse websites and watch online videos in the built-in browser.\n\nDownloads\nSave videos and music from supported websites, and manage downloads.\n\nFile recovery\nScan accessible files, preview results and copy selected items to your save folder. Recovery depends on whether files remain readable.</string>
+    <string name="app_about_features_body">Music\nSearch and play music, and manage your playlists.\n\nBrowsing\nBrowse websites and watch online videos in the built-in browser.\n\nDownloads\nSave videos and music from supported websites, and manage downloads.\n\nFile recovery\nScan accessible files, preview results and copy selected items to your save folder. Recovery depends on whether files remain readable.\n\nMedia processing\nFFmpeg 7.1.6 handles local remuxing and audio extraction under LGPL 2.1 or later. See app/src/mediaTools for source and build details.</string>
 </resources>

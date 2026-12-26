@@ -40,7 +40,7 @@ public class BrowserScriptHttpTest {
             });serving.start();
             java.util.List<String> events=new java.util.ArrayList<>();
             java.util.List<JSONObject> progress=new java.util.ArrayList<>();
-            JSONObject result=BrowserScriptHttp.request(new JSONObject().put("url","http://127.0.0.1:"+server.getLocalPort()+"/success"),Proxy.NO_PROXY,c->{},
+            JSONObject result=BrowserScriptHttp.request(new JSONObject().put("url","http://127.0.0.1:"+server.getLocalPort()+"/success"),c->{},
                     (event,state)->{if(event.equals("progress"))progress.add(state);else events.add(event+":"+state.optInt("readyState"));});
             assertEquals(java.util.Arrays.asList("loadstart:1","readystatechange:2","readystatechange:3"),events);
             assertEquals("Successful response reaches DONE with its body",4,result.getInt("readyState"));
@@ -51,7 +51,7 @@ public class BrowserScriptHttpTest {
             assertNull(failure.get(2,TimeUnit.SECONDS));serving.join(1000);
         }
     }
-    @Test public void nativeRequestPreservesHttpErrorsAndUsesExplicitProxy() throws Exception {
+    @Test public void nativeRequestPreservesHttpErrorsAndPostBody() throws Exception {
         try (ServerSocket server=new ServerSocket(0,1,InetAddress.getByName("127.0.0.1"))) {
             CompletableFuture<String> request=new CompletableFuture<>();
             Thread serving=new Thread(() -> {
@@ -69,10 +69,9 @@ public class BrowserScriptHttpTest {
                     socket.getOutputStream().write(response);socket.getOutputStream().flush();
                 } catch(Exception error){request.completeExceptionally(error);}
             }); serving.start();
-            Proxy proxy=new Proxy(Proxy.Type.HTTP,new InetSocketAddress("127.0.0.1",server.getLocalPort()));
-            JSONObject result=BrowserScriptHttp.request(new JSONObject().put("url","http://does-not-resolve.invalid/api")
-                    .put("method","POST").put("data","key=value").put("timeout",5000),proxy);
-            assertEquals("Proxy receives target URL without local DNS lookup","POST http://does-not-resolve.invalid/api HTTP/1.1|key=value",request.get(5,TimeUnit.SECONDS));
+            JSONObject result=BrowserScriptHttp.request(new JSONObject().put("url","http://127.0.0.1:"+server.getLocalPort()+"/api")
+                    .put("method","POST").put("data","key=value").put("timeout",5000));
+            assertEquals("Server receives path and body","POST /api HTTP/1.1|key=value",request.get(5,TimeUnit.SECONDS));
             assertEquals("HTTP error is a response, not discarded as transport failure",403,result.getInt("status"));
             assertEquals("Via stops HTTP failures at headers received",2,result.getInt("readyState"));
             assertFalse("Via does not consume HTTP error bodies",result.has("responseText"));
@@ -151,7 +150,7 @@ public class BrowserScriptHttpTest {
                 catch(Exception error){accepted.completeExceptionally(error);}});
             serving.start();
             try {
-                BrowserScriptHttp.request(new JSONObject().put("url","http://127.0.0.1:"+server.getLocalPort()+"/stall").put("timeout",200),Proxy.NO_PROXY);
+                BrowserScriptHttp.request(new JSONObject().put("url","http://127.0.0.1:"+server.getLocalPort()+"/stall").put("timeout",200));
                 fail("Read must time out instead of hanging a worker");
             } catch(SocketTimeoutException expected) {assertTrue(accepted.get(1,TimeUnit.SECONDS));}
             finally {release.countDown();serving.join(1000);}
@@ -180,12 +179,12 @@ public class BrowserScriptHttpTest {
             String target="http://127.0.0.1:"+server.getLocalPort()+"/cookie";
             JSONObject details=new JSONObject().put("url",target).put("timeout",3000)
                     .put("headers",new JSONObject().put("cOoKiE","header=one")).put("cookie","explicit=two");
-            BrowserScriptHttp.request(details.put("anonymous",true),Proxy.NO_PROXY);
-            BrowserScriptHttp.request(details.put("anonymous",false),Proxy.NO_PROXY);
+            BrowserScriptHttp.request(details.put("anonymous",true));
+            BrowserScriptHttp.request(details.put("anonymous",false));
             details.remove("headers");
-            BrowserScriptHttp.request(details,Proxy.NO_PROXY);
+            BrowserScriptHttp.request(details);
             details.remove("cookie");
-            BrowserScriptHttp.request(details,Proxy.NO_PROXY);
+            BrowserScriptHttp.request(details);
             assertEquals("Anonymous removes both sources; normal requests combine them without leaking to subsequent calls",
                     java.util.Arrays.asList("","header=one;explicit=two","explicit=two",""),received.get(5,TimeUnit.SECONDS));
             serving.join(1000);
@@ -251,7 +250,7 @@ public class BrowserScriptHttpTest {
         }
     }
     @Test public void unsupportedSchemesCannotReadLocalFiles() throws Exception {
-        try { BrowserScriptHttp.request(new JSONObject().put("url","file:///data/local/tmp/script.txt"),Proxy.NO_PROXY);fail("file URL must be rejected"); }
+        try { BrowserScriptHttp.request(new JSONObject().put("url","file:///data/local/tmp/script.txt"));fail("file URL must be rejected"); }
         catch(IOException expected){assertTrue(expected.getMessage().contains("HTTP(S)"));}
     }
 

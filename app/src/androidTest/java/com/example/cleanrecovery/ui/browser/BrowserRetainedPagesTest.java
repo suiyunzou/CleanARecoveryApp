@@ -46,6 +46,85 @@ import static org.junit.Assert.*;
 public class BrowserRetainedPagesTest {
     private final Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
 
+    @Test public void probeRechecksSelectFrameEditingPlaybackAndUnknownContent() throws Exception {
+        java.util.concurrent.CountDownLatch ready = new java.util.concurrent.CountDownLatch(1);
+        WebView view = main(() -> {
+            WebView page = new WebView(instrumentation.getTargetContext());
+            page.getSettings().setBlockNetworkLoads(true);
+            page.getSettings().setJavaScriptEnabled(true);
+            page.setWebViewClient(new android.webkit.WebViewClient() {
+                @Override public void onPageFinished(WebView view, String url) { ready.countDown(); }
+            });
+            page.loadDataWithBaseURL("https://fixture.invalid/", "<!doctype html>"
+                    + "<select id='s'><option disabled>x</option><option>a</option><option>b</option></select>"
+                    + "<select multiple><option selected>a</option><option>b</option></select>"
+                    + "<iframe srcdoc='<textarea></textarea>'></iframe><video></video>",
+                    "text/html", "utf-8", null);
+            return page;
+        });
+        try {
+            assertTrue(ready.await(5, TimeUnit.SECONDS));
+            assertEquals("true", probe(view, ""));
+            assertEquals("false", probe(view, "document.querySelector('#s').selectedIndex=2;"));
+            assertEquals("true", probe(view, "document.querySelector('#s').selectedIndex=1;"));
+            String field = "document.querySelector('iframe').contentDocument.querySelector('textarea')";
+            assertEquals("false", probe(view, field + ".value='draft';"));
+            assertEquals("true", probe(view, field + ".value='';"));
+            assertEquals("true", probe(view, "var host=document.body.appendChild(document.createElement('div'));"
+                    + "host.id='component';host.attachShadow({mode:'open'}).innerHTML='<textarea></textarea><video></video>';"));
+            String shadow = "document.getElementById('component').shadowRoot";
+            assertEquals("false", probe(view, shadow + ".querySelector('textarea').value='draft';"));
+            assertEquals("true", probe(view, shadow + ".querySelector('textarea').value='';"));
+            assertEquals("false", probe(view, shadow + ".querySelector('video').setAttribute('via-data-playing','true');"));
+            assertEquals("true", probe(view, "document.getElementById('component').remove();"));
+            assertEquals("false", probe(view, "document.querySelector('video').setAttribute('via-data-playing','true');"));
+            assertEquals("true", probe(view, "document.querySelector('video').remove();"));
+            assertEquals("false", probe(view, "document.body.appendChild(document.createElement('object'));"));
+        } finally {
+            main(() -> { view.destroy(); return null; });
+        }
+    }
+
+    @Test public void idleHistoryExpiresWithoutFurtherNavigationWithinBudget() throws Exception {
+        TabManager tabs = new TabManager();
+        java.util.concurrent.CompletableFuture<Long> released = new java.util.concurrent.CompletableFuture<>();
+        BrowserPageRetention retention = main(() -> {
+            TabManager.Tab tab = tabs.newTab(new WebView(instrumentation.getTargetContext()));
+            TabManager.Page history = tab.pageFor(tab.webView);
+            tab.appendPage(new WebView(instrumentation.getTargetContext()));
+            BrowserPageRetention controller = new BrowserPageRetention(null, tabs, new BrowserPageRetention.Host() {
+                @Override public boolean canRelease(TabManager.Tab owner, TabManager.Page page) {
+                    return true;
+                }
+                @Override public boolean saveAndRelease(TabManager.Tab owner, TabManager.Page page) {
+                    released.complete(page == history ? SystemClock.elapsedRealtime() - page.lastActiveMs : -1L);
+                    return true;
+                }
+            });
+            history.lastActiveMs = SystemClock.elapsedRealtime() - 299000L;
+            controller.setVisible(true);
+            return controller;
+        });
+        try {
+            assertTrue("Only history reaching five minutes should expire", released.get(5, TimeUnit.SECONDS) >= 300000L);
+        } finally {
+            main(() -> {
+                retention.close();
+                for (TabManager.Page page : tabs.current().clearPages()) page.webView.destroy();
+                return null;
+            });
+        }
+    }
+
+    private String probe(WebView view, String setup) throws Exception {
+        java.util.concurrent.CompletableFuture<String> result = new java.util.concurrent.CompletableFuture<>();
+        main(() -> {
+            view.evaluateJavascript(setup + BrowserPageRetention.CHECK, result::complete);
+            return null;
+        });
+        return result.get(4, TimeUnit.SECONDS);
+    }
+
     @Test public void frozenPagesRestoreThroughBackAndForwardWithoutOpeningAnotherTab() throws Exception {
         SharedPreferences storage = instrumentation.getTargetContext().getSharedPreferences("via_browser_prefs", 0);
         Map<String, Object> original = snapshot(storage);
@@ -82,18 +161,21 @@ public class BrowserRetainedPagesTest {
                     firstInstances.add(main(() -> tab.webView));
                 }
 
+                int budget = instrumentation.getTargetContext().getSystemService(android.app.ActivityManager.class)
+                        .isLowRamDevice() ? 2 : 4;
+                awaitReleased(main(() -> tab.pages().get(5 - budget)));
                 main(() -> {
                     assertEquals("Back-without-reload must retain six internal page records", 6, tab.pages().size());
                     assertEquals(5, tab.pageIndex());
                     assertEquals("Internal pages must not become extra top-level tabs", 1, tabs(browser).size());
                     List<TabManager.Page> pages = tab.pages();
-                    for (int index = 0; index < 2; index++) {
-                        assertNull("Pages outside Via's three-page back window must release their WebView", pages.get(index).webView);
+                    for (int index = 0; index < 6 - budget; index++) {
+                        assertNull("Pages outside the active budget must release their WebView", pages.get(index).webView);
                         assertNotNull("Released pages must retain state for history navigation", pages.get(index).savedState);
                         assertFalse("A frozen record must contain actual saved browser state", pages.get(index).savedState.isEmpty());
                         assertEquals(fixtureUrls.get(index), pages.get(index).url);
                     }
-                    for (int index = 2; index < 6; index++) {
+                    for (int index = 6 - budget; index < 6; index++) {
                         assertSame("Recent pages must keep their original live document", firstInstances.get(index), pages.get(index).webView);
                     }
                     return null;
@@ -126,23 +208,24 @@ public class BrowserRetainedPagesTest {
                     });
                 }
 
+                TabManager.Page stale = main(() -> tab.pages().get(budget == 2 ? 4 : 3));
+                WebView fresh = main(() -> tab.pages().get(4).webView);
+                WebView current = main(() -> tab.webView);
                 main(() -> {
-                    List<TabManager.Page> pages = tab.pages();
-                    TabManager.Page stale = pages.get(3), fresh = pages.get(4), current = pages.get(5);
-                    WebView freshWeb = fresh.webView, currentWeb = current.webView;
                     assertNotNull(stale.webView);
-                    assertNotNull(freshWeb);
+                    assertNotNull(fresh);
                     stale.lastActiveMs = SystemClock.elapsedRealtime() - 300001L;
-                    fresh.lastActiveMs = SystemClock.elapsedRealtime();
                     Method trim = BrowserActivity.class.getDeclaredMethod("trimRetainedPages", TabManager.Tab.class);
                     trim.setAccessible(true);
                     trim.invoke(browser, tab);
-                    assertNull("Even an in-window page must freeze after five minutes away", stale.webView);
+                    return null;
+                });
+                awaitReleased(stale);
+                main(() -> {
                     assertNotNull(stale.savedState);
                     assertFalse(stale.savedState.isEmpty());
-                    assertSame("A fresh neighbouring page must remain live", freshWeb, fresh.webView);
-                    assertSame("Age trimming must never destroy the current document", currentWeb, current.webView);
-                    assertSame(currentWeb, tab.webView);
+                    if (budget > 2) assertSame("A fresh neighbour must remain live", fresh, tab.pages().get(4).webView);
+                    assertSame("Age trimming must never destroy the current document", current, tab.webView);
                     return null;
                 });
                 assertNull("The concurrent HTTP fixture must not fail", server.failure.get());
@@ -166,6 +249,17 @@ public class BrowserRetainedPagesTest {
                 assertEquals("The fixture must restore browser and session preferences exactly", original, snapshot(storage));
             }
         }
+    }
+
+    static void awaitReleased(TabManager.Page page) throws Exception {
+        long deadline = SystemClock.elapsedRealtime() + 6000;
+        do {
+            FutureTask<Boolean> gone = new FutureTask<>(() -> page.webView == null);
+            InstrumentationRegistry.getInstrumentation().runOnMainSync(gone);
+            if (gone.get()) return;
+            Thread.sleep(25);
+        } while (SystemClock.elapsedRealtime() < deadline);
+        fail("The background page never passed its release check");
     }
 
     private void loadAddress(BrowserActivity browser, String url) throws Exception {
@@ -237,7 +331,7 @@ public class BrowserRetainedPagesTest {
         assertTrue("Preference restoration must reach disk", editor.commit());
     }
 
-    private static final class PageServer implements AutoCloseable {
+    static final class PageServer implements AutoCloseable {
         final String fixture;
         final ServerSocket server;
         final ExecutorService workers = Executors.newCachedThreadPool();
