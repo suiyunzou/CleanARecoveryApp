@@ -3,7 +3,6 @@ package com.example.cleanrecovery.background;
 import static org.junit.Assert.*;
 
 import android.app.Instrumentation;
-import android.webkit.CookieManager;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 import com.example.cleanrecovery.download.UniversalDownloadManager;
@@ -12,9 +11,6 @@ import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -23,117 +19,158 @@ import org.junit.runner.RunWith;
 @RunWith(AndroidJUnit4.class)
 public class BrowserFileDownloaderTest {
     private final Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
-    private CookieManager cookies;
-    private boolean originalAcceptCookies;
-    private String originA, originB;
     private File directory;
+    private final Map<String, String> sessions = new HashMap<>();
+    private final BrowserFileDownloader.Session cookies = new BrowserFileDownloader.Session() {
+        @Override public String getCookie(String url) { return sessions.get(URI.create(url).getAuthority()); }
+        @Override public void setCookie(String url, String value) {
+            sessions.put(URI.create(url).getAuthority(), value.split(";", 2)[0]);
+        }
+        @Override public void flush() {}
+    };
 
-    @Before public void setup() throws Exception {
-        String fixture = "download-" + UUID.randomUUID();
-        originA = "http://" + fixture + "-a.test";
-        originB = "http://" + fixture + "-b.test";
-        instrumentation.runOnMainSync(() -> {
-            cookies = CookieManager.getInstance();
-            originalAcceptCookies = cookies.acceptCookie();
-            cookies.setAcceptCookie(true);
+    private BrowserFileDownloader fixtureClient() {
+        return new BrowserFileDownloader(cookies, url -> {
+            if (!"127.0.0.1".equals(url.getHost()) || !"http".equals(url.getProtocol()) || url.getPort() <= 0)
+                throw new IOException("Local test server required");
+            return (HttpURLConnection) url.openConnection(java.net.Proxy.NO_PROXY);
         });
-        directory = new File(instrumentation.getTargetContext().getCacheDir(), fixture);
+    }
+
+    @Before public void setup() {
+        directory = new File(instrumentation.getTargetContext().getCacheDir(), "download-" + UUID.randomUUID());
         assertTrue(directory.mkdir());
     }
 
-    @After public void cleanup() throws Exception {
-        try {
-            if (cookies != null) {
-                try {
-                    for (String origin : new String[]{originA, originB})
-                        setCookie(origin, "browser_session=; Max-Age=0; Path=/");
-                    cookies.flush();
-                } finally { instrumentation.runOnMainSync(() -> cookies.setAcceptCookie(originalAcceptCookies)); }
-            }
-        } finally {
-            if (directory != null && directory.exists()) {
-                File[] files = directory.listFiles();
-                assertNotNull(files);
-                for (File file : files) assertTrue("Remove only this test's downloaded file", file.delete());
-                assertTrue(directory.delete());
-            }
-        }
+    @After public void cleanup() {
+        if (directory == null || !directory.isDirectory()) return;
+        File[] files = directory.listFiles();
+        assertNotNull(files);
+        for (File file : files) assertTrue("Remove only this test's downloaded file", file.delete());
+        assertTrue(directory.delete());
     }
 
     @Test public void redirectsUseTargetCookiesAndKeepTheHlsManifestAsRawBytes() throws Exception {
-        setCookie(originA, "browser_session=source; Path=/");
-        setCookie(originB, "browser_session=target; Path=/");
         byte[] manifest = "#EXTM3U\n#EXTINF:4,\nsegment-that-must-not-be-fetched.ts\n#EXT-X-ENDLIST\n".getBytes(StandardCharsets.UTF_8);
         Map<String, String> headers = requestHeaders();
         headers.put("Cookie", "browser_session=stale-captured-cookie");
         headers.put("Accept-Encoding", "gzip");
-        try (HttpFixture proxy = new HttpFixture(request -> {
-            if (request.target.equals(originA + "/start.m3u8"))
+        try (HttpFixture other = new HttpFixture(request -> {
+            assertEquals("/final.m3u8", request.target);
+            return new Response(200, manifest).header("Content-Type", "application/vnd.apple.mpegurl");
+        }); HttpFixture site = new HttpFixture(request -> {
+            if (request.target.equals("/start.m3u8"))
                 return new Response(302, new byte[0]).header("Location", "/next.m3u8")
                         .header("Set-Cookie", "browser_session=updated; Path=/");
-            if (request.target.equals(originA + "/next.m3u8"))
-                return new Response(307, new byte[0]).header("Location", originB + "/final.m3u8");
-            if (request.target.equals(originB + "/final.m3u8"))
-                return new Response(200, manifest).header("Content-Type", "application/vnd.apple.mpegurl");
-            throw new AssertionError("The raw download must not fetch media segments: " + request.target);
+            if (request.target.equals("/next.m3u8"))
+                return new Response(307, new byte[0]).header("Location", other.url("/final.m3u8"));
+            throw new AssertionError("Unexpected request: " + request.target);
         })) {
+            cookies.setCookie(site.url("/"), "browser_session=source");
+            cookies.setCookie(other.url("/"), "browser_session=target");
             File output = new File(directory, "selected.m3u8");
-            new BrowserFileDownloader(proxy.proxy()).download(originA + "/start.m3u8", output, headers, null);
+            fixtureClient().download(site.url("/start.m3u8"), output, headers, null);
             assertArrayEquals("The selected manifest must retain its original content", manifest, read(output));
-            assertEquals(3, proxy.requests.size());
-            assertEquals("browser_session=source", proxy.requests.get(0).header("Cookie"));
-            assertEquals("browser_session=updated", proxy.requests.get(1).header("Cookie"));
-            assertEquals("browser_session=target", proxy.requests.get(2).header("Cookie"));
-            assertEquals("Bearer fixture-only", proxy.requests.get(0).header("Authorization"));
-            assertEquals("Bearer fixture-only", proxy.requests.get(1).header("Authorization"));
-            assertNull("Do not forward credentials to the redirect's other origin", proxy.requests.get(2).header("Authorization"));
-            for (Request request : proxy.requests) {
+            List<Request> all = new ArrayList<>(site.requests);
+            all.addAll(other.requests);
+            assertEquals(3, all.size());
+            assertEquals("browser_session=source", all.get(0).header("Cookie"));
+            assertEquals("browser_session=updated", all.get(1).header("Cookie"));
+            assertEquals("browser_session=target", all.get(2).header("Cookie"));
+            assertEquals("Bearer fixture-only", all.get(0).header("Authorization"));
+            assertEquals("Bearer fixture-only", all.get(1).header("Authorization"));
+            assertNull("Do not forward credentials to the redirect's other origin", all.get(2).header("Authorization"));
+            for (Request request : all) {
                 assertEquals("BrowserFixture/1.0", request.header("User-Agent"));
                 assertEquals("https://page.example.test/watch", request.header("Referer"));
                 assertEquals("identity", request.header("Accept-Encoding"));
             }
-            assertEquals("Set-Cookie is returned to the browser's session", "browser_session=updated", cookies.getCookie(originA + "/"));
+            assertEquals("Set-Cookie is returned to the browser's session", "browser_session=updated", cookies.getCookie(site.url("/")));
         }
     }
 
-    @Test public void dashManifestResumesThroughTheInjectedProxyWithoutFetchingItsSegments() throws Exception {
-        setCookie(originA, "browser_session=dash; Path=/");
+    @Test public void dashManifestLeavesUnverifiablePartIntactAndFetchesOnlyRawBytes() throws Exception {
         byte[] manifest = "<MPD><Period><SegmentURL media=\"do-not-fetch.m4s\"/></Period></MPD>".getBytes(StandardCharsets.UTF_8);
         int offset = 19;
-        try (HttpFixture proxy = new HttpFixture(request -> {
-            assertEquals(originA + "/movie.mpd", request.target);
-            assertEquals("bytes=" + offset + "-", request.header("Range"));
+        try (HttpFixture site = new HttpFixture(request -> {
+            assertEquals("/movie.mpd", request.target);
+            assertNull(request.header("Range"));
             assertEquals("browser_session=dash", request.header("Cookie"));
-            return new Response(206, Arrays.copyOfRange(manifest, offset, manifest.length))
-                    .header("Content-Range", "bytes " + offset + "-" + (manifest.length - 1) + "/" + manifest.length)
+            return new Response(200, manifest)
                     .header("Content-Type", "application/dash+xml");
         })) {
             File output = new File(directory, "movie.mpd");
             File part = new File(output.getAbsolutePath() + UniversalDownloadManager.PART_SUFFIX);
             try (FileOutputStream stream = new FileOutputStream(part)) { stream.write(manifest, 0, offset); }
-            new BrowserFileDownloader(proxy.proxy()).download(originA + "/movie.mpd", output, requestHeaders(), null);
+            cookies.setCookie(site.url("/"), "browser_session=dash");
+            fixtureClient().download(site.url("/movie.mpd"), output, requestHeaders(), null);
             assertArrayEquals(manifest, read(output));
-            assertFalse(part.exists());
-            assertEquals("Only the selected raw resource is requested", 1, proxy.requests.size());
+            assertArrayEquals(Arrays.copyOf(manifest, offset), read(part));
+            assertEquals("Only the selected raw resource is requested", 1, site.requests.size());
         }
     }
 
-    @Test public void failedProxyDoesNotFallBackToTheReachableOrigin() throws Exception {
-        try (HttpFixture origin = new HttpFixture(request -> new Response(200, new byte[]{1, 2, 3}))) {
-            int unavailablePort;
-            try (ServerSocket reserve = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
-                unavailablePort = reserve.getLocalPort();
-            }
-            Proxy unavailable = new Proxy(Proxy.Type.HTTP, new InetSocketAddress("127.0.0.1", unavailablePort));
-            File output = new File(directory, "no-direct-fallback.bin");
-            try {
-                new BrowserFileDownloader(unavailable).download(origin.url("/file"), output, null);
-                fail("An unavailable selected proxy must fail the download");
-            } catch (IOException expected) {
-                assertFalse(output.exists());
-                assertTrue("The reachable origin must receive no direct request", origin.requests.isEmpty());
-            }
+    @Test public void dashManifestUsesVerifiedRangeWithoutFetchingItsSegments() throws Exception {
+        byte[] bytes = "<MPD><Period><SegmentURL media=\"not-requested\"/></Period></MPD>".getBytes(StandardCharsets.UTF_8);
+        int offset = 18;
+        String etag = "\"strong-1\"";
+        try (HttpFixture site = new HttpFixture(request -> {
+            assertEquals("/movie.mpd", request.target);
+            assertEquals("bytes=" + offset + "-", request.header("Range"));
+            assertEquals(etag, request.header("If-Range"));
+            return new Response(206, Arrays.copyOfRange(bytes, offset, bytes.length))
+                    .header("ETag", etag)
+                    .header("Content-Range", "bytes " + offset + "-" + (bytes.length - 1) + "/" + bytes.length);
+        })) {
+            String url = site.url("/movie.mpd");
+            File output = new File(directory, "video.mpd");
+            DownloadQueueManager.DownloadTask task = new DownloadQueueManager.DownloadTask(
+                    8, url, null, null, null, 1, requestHeaders(), true);
+            File part = new BrowserTransfer(task, output, null).fresh();
+            try (FileOutputStream stream = new FileOutputStream(part)) { stream.write(bytes, 0, offset); stream.getFD().sync(); }
+            task.checkpoint = new org.json.JSONObject(task.checkpoint).put("etag", etag).put("expected", bytes.length)
+                    .put("synced", offset).put("prefixHash", IntegrityVerifier.computeSha256(part))
+                    .put("resource", BrowserTransfer.resource(new java.net.URL(url))).toString();
+            BrowserTransfer resumed = new BrowserTransfer(task, output, null);
+            resumed.fetch(fixtureClient(), task.requestHeaders, null);
+            assertArrayEquals(bytes, read(resumed.verifyAndPublish()));
+            assertFalse(part.exists());
+            assertEquals(1, site.requests.size());
         }
+    }
+
+    @Test public void equalLengthLocalEditCannotReuseAValidRemoteVersion() throws Exception {
+        byte[] bytes = "abc+real".getBytes(StandardCharsets.UTF_8);
+        try (HttpFixture site = new HttpFixture(request -> {
+            assertNull(request.header("Range"));
+            return new Response(200, bytes).header("ETag", "\"same-remote\"");
+        })) {
+            String url = site.url("/asset.bin");
+            File output = new File(directory, "asset.bin");
+            DownloadQueueManager.DownloadTask task = new DownloadQueueManager.DownloadTask(
+                    12, url, null, null, null, 1, requestHeaders(), true);
+            File part = new BrowserTransfer(task, output, null).fresh();
+            try (FileOutputStream stream = new FileOutputStream(part)) { stream.write(bytes, 0, 3); stream.getFD().sync(); }
+            task.checkpoint = new org.json.JSONObject(task.checkpoint).put("etag", "\"same-remote\"")
+                    .put("expected", bytes.length).put("synced", 3).put("prefixHash", IntegrityVerifier.computeSha256(part))
+                    .put("resource", BrowserTransfer.resource(new java.net.URL(url))).toString();
+            byte[] altered = {9, 8, 7};
+            try (FileOutputStream stream = new FileOutputStream(part)) { stream.write(altered); }
+            BrowserTransfer resumed = new BrowserTransfer(task, output, null);
+            resumed.fetch(fixtureClient(), task.requestHeaders, null);
+            assertArrayEquals(bytes, read(resumed.verifyAndPublish()));
+            assertArrayEquals(altered, read(part));
+        }
+    }
+
+    @Test public void onlySameStrongVersionAndCompleteRangeCanAppend() {
+        String old = "\"version-a\"", other = "\"version-b\"";
+        String range = "bytes 10-19/20";
+        assertTrue(BrowserTransfer.canAppend(10, 20, old, 206, old, range, 10));
+        assertFalse(BrowserTransfer.canAppend(10, 20, old, 206, other, range, 10));
+        assertFalse(BrowserTransfer.canAppend(10, 20, old, 200, old, range, 10));
+        assertFalse(BrowserTransfer.canAppend(10, 20, old, 206, old, "bytes 11-19/20", 9));
+        assertFalse(BrowserTransfer.canAppend(10, 20, "W/" + old, 206, "W/" + old, range, 10));
     }
 
     private Map<String, String> requestHeaders() {
@@ -142,17 +179,6 @@ public class BrowserFileDownloaderTest {
         headers.put("Referer", "https://page.example.test/watch");
         headers.put("Authorization", "Bearer fixture-only");
         return headers;
-    }
-
-    private void setCookie(String origin, String value) throws Exception {
-        CountDownLatch completed = new CountDownLatch(1);
-        AtomicBoolean result = new AtomicBoolean();
-        instrumentation.runOnMainSync(() -> cookies.setCookie(origin, value, success -> {
-            result.set(success);
-            completed.countDown();
-        }));
-        assertTrue("Fixture CookieManager operation must complete", completed.await(5, TimeUnit.SECONDS));
-        assertTrue("Fixture CookieManager operation must succeed", result.get());
     }
 
     private byte[] read(File file) throws IOException {
@@ -213,7 +239,6 @@ public class BrowserFileDownloaderTest {
             }, "browser-file-download-fixture");
             thread.start();
         }
-        Proxy proxy() { return new Proxy(Proxy.Type.HTTP, new InetSocketAddress("127.0.0.1", server.getLocalPort())); }
         String url(String path) { return "http://127.0.0.1:" + server.getLocalPort() + path; }
         @Override public void close() throws Exception {
             server.close(); thread.join(6000);

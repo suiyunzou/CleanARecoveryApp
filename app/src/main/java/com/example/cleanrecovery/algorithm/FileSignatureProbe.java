@@ -29,7 +29,7 @@ public final class FileSignatureProbe {
         if (file == null || !file.isFile() || !file.canRead()) {
             return null;
         }
-        if (file.length() <= 0L || file.length() > ScanLimits.SIGNATURE_MAX_FILE_BYTES) {
+        if (file.length() <= 0L) {
             return null;
         }
         byte[] prefix = readPrefix(file, ScanLimits.SIGNATURE_PREFIX_BYTES);
@@ -75,7 +75,15 @@ public final class FileSignatureProbe {
             return new ProbeResult(RecoveryType.DOCUMENT, zipMime(prefix));
         }
         if (matchesFtyp(prefix)) {
+            if (prefix.length >= 12 && prefix[8] == 'M' && prefix[9] == '4'
+                    && (prefix[10] == 'A' || prefix[10] == 'B' || prefix[10] == 'P')) {
+                return new ProbeResult(RecoveryType.AUDIO, "audio/mp4");
+            }
             return new ProbeResult(RecoveryType.VIDEO, "video/mp4");
+        }
+        if (prefix.length >= 12 && prefix[0] == 'R' && prefix[1] == 'I' && prefix[2] == 'F'
+                && prefix[3] == 'F' && prefix[8] == 'W' && prefix[9] == 'A' && prefix[10] == 'V' && prefix[11] == 'E') {
+            return new ProbeResult(RecoveryType.AUDIO, "audio/wav");
         }
         if (matchesRiff(prefix)) {
             return new ProbeResult(RecoveryType.VIDEO, "video/avi");

@@ -63,7 +63,7 @@ public final class SegmentMerger {
     public static void downloadAndMergeHls(String m3u8Url, File outFile,
                                             java.util.Map<String, String> headers,
                                             MergeProgressCallback callback) throws IOException {
-        Log.i(TAG, "开始下载HLS流: " + m3u8Url);
+        checkActive();
 
         // 1. 获取 m3u8 内容
         String playlist = fetchText(m3u8Url, headers);
@@ -77,7 +77,6 @@ public final class SegmentMerger {
             if (mediaPlaylistUrl == null) {
                 throw new IOException("Master Playlist中未找到可用的Media Playlist");
             }
-            Log.i(TAG, "选择最高分辨率: " + mediaPlaylistUrl);
             playlist = fetchText(mediaPlaylistUrl, headers);
             m3u8Url = mediaPlaylistUrl;
         }
@@ -104,8 +103,8 @@ public final class SegmentMerger {
     public static void downloadAndMergeSegments(List<String> segmentUrls, File outFile,
                                                  java.util.Map<String, String> headers,
                                                  MergeProgressCallback callback) throws IOException {
-        File tempDir = new File(outFile.getParentFile(), ".merge_temp_" + outFile.getName());
-        if (!tempDir.exists() && !tempDir.mkdirs()) {
+        File tempDir = new File(outFile.getParentFile(), ".merge_temp_" + java.util.UUID.randomUUID());
+        if (!tempDir.mkdir()) {
             throw new IOException("无法创建临时目录: " + tempDir);
         }
 
@@ -116,15 +115,7 @@ public final class SegmentMerger {
                 String segUrl = segmentUrls.get(i);
                 File segFile = new File(tempDir, String.format(Locale.US, "seg_%05d.ts", i));
 
-                // 断点续传：已下载的分片跳过
-                if (segFile.exists() && segFile.length() > 0) {
-                    Log.d(TAG, "分片 " + (i + 1) + "/" + total + " 已存在，跳过");
-                    if (callback != null) {
-                        callback.onSegmentProgress(i + 1, total, 0);
-                    }
-                    continue;
-                }
-
+                checkActive();
                 long startTime = System.currentTimeMillis();
                 downloadFile(segUrl, segFile, headers);
                 long elapsed = System.currentTimeMillis() - startTime;
@@ -200,6 +191,10 @@ public final class SegmentMerger {
     }
 
     /** 合并临时目录中的所有分片到输出文件。 */
+    private static void checkActive() throws IOException {
+        if (Thread.currentThread().isInterrupted()) throw new IOException("分片传输已停止");
+    }
+
     private static void mergeFiles(File tempDir, File outFile, int totalSegments) throws IOException {
         try (FileOutputStream fos = new FileOutputStream(outFile)) {
             byte[] buffer = new byte[64 * 1024];
@@ -211,6 +206,7 @@ public final class SegmentMerger {
                 try (FileInputStream fis = new FileInputStream(segFile)) {
                     int n;
                     while ((n = fis.read(buffer)) > 0) {
+                        checkActive();
                         fos.write(buffer, 0, n);
                     }
                 }
@@ -224,7 +220,9 @@ public final class SegmentMerger {
                                       java.util.Map<String, String> headers) throws IOException {
         HttpURLConnection conn = null;
         try {
-            conn = (HttpURLConnection) new URL(url).openConnection();
+            checkActive();
+            URL address = new URL(url);
+            conn = (HttpURLConnection) address.openConnection();
             conn.setConnectTimeout(15000);
             conn.setReadTimeout(30000);
             conn.setRequestProperty("Accept-Encoding", "identity");
@@ -245,6 +243,7 @@ public final class SegmentMerger {
                 byte[] buffer = new byte[64 * 1024];
                 int n;
                 while ((n = is.read(buffer)) > 0) {
+                    checkActive();
                     fos.write(buffer, 0, n);
                 }
             }
@@ -257,7 +256,9 @@ public final class SegmentMerger {
     private static String fetchText(String url, java.util.Map<String, String> headers) throws IOException {
         HttpURLConnection conn = null;
         try {
-            conn = (HttpURLConnection) new URL(url).openConnection();
+            checkActive();
+            URL address = new URL(url);
+            conn = (HttpURLConnection) address.openConnection();
             conn.setConnectTimeout(15000);
             conn.setReadTimeout(30000);
             conn.setRequestProperty("User-Agent",
@@ -277,6 +278,7 @@ public final class SegmentMerger {
                     new InputStreamReader(conn.getInputStream(), "UTF-8"))) {
                 String line;
                 while ((line = reader.readLine()) != null) {
+                    checkActive();
                     sb.append(line).append("\n");
                 }
             }

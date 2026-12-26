@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="core_bg">#101115</color>
+    <color name="core_surface">#1D1F25</color>
+    <color name="core_text">#F4F6FA</color>
+    <color name="core_secondary">#ACB3C1</color>
+    <color name="core_accent">#64B7FF</color>
+    <color name="core_line">#383D47</color>
+    <color name="core_drawer_top">#262D39</color>
+    <color name="core_drawer_bottom">#151C29</color>
+</resources>

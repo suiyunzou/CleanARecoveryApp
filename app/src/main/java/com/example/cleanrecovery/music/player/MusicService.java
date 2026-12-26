@@ -6,7 +6,7 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
 import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
+import com.example.cleanrecovery.music.ui.MusicCoverLoader;
 import android.graphics.BitmapShader;
 import android.graphics.Canvas;
 import android.graphics.Paint;
@@ -25,11 +25,6 @@ import com.example.cleanrecovery.R;
 import com.example.cleanrecovery.music.data.SongInfo;
 import com.example.cleanrecovery.music.ui.MusicPlayerActivity;
 
-import java.io.InputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -43,6 +38,7 @@ import java.util.concurrent.atomic.AtomicReference;
  */
 public class MusicService extends Service implements MusicPlayer.Callback {
 
+    private static final String ACTION_START_PLAYBACK = "com.example.cleanrecovery.music.START_PLAYBACK";
     public static final String ACTION_TOGGLE = "com.example.cleanrecovery.music.TOGGLE";
     public static final String ACTION_NEXT = "com.example.cleanrecovery.music.NEXT";
     public static final String ACTION_PREV = "com.example.cleanrecovery.music.PREV";
@@ -51,16 +47,24 @@ public class MusicService extends Service implements MusicPlayer.Callback {
 
     private static final String CHANNEL_ID = "music_playback_channel";
     private static final int NOTIFICATION_ID = 1001;
+    private static final String EXTRA_GENERATION = "playback_generation";
+    private static volatile long generation = android.os.SystemClock.elapsedRealtimeNanos();
+
+    static Intent foregroundIntent(android.content.Context context) {
+        return new Intent(context, MusicService.class).setAction(ACTION_START_PLAYBACK)
+                .putExtra(EXTRA_GENERATION, generation);
+    }
 
     private MusicPlayer player;
     private DesktopLyricsController desktopLyrics;
     private NotificationManager notificationManager;
     private MediaSessionCompat mediaSession;
     private android.os.PowerManager.WakeLock transitionWakeLock;
-    private final ExecutorService coverExecutor = Executors.newSingleThreadExecutor();
+    private MusicCoverLoader.Request coverRequest;
     /** 已加载的圆角封面(按歌曲 hash 缓存);coverSongKey 标记归属,切歌失效。 */
     private final AtomicReference<Bitmap> coverBitmap = new AtomicReference<>(null);
     private volatile String coverSongKey;
+    private long retryCoverAfter;
     private volatile boolean notificationShowing;
 
     @Override
@@ -101,15 +105,32 @@ public class MusicService extends Service implements MusicPlayer.Callback {
             }
         }
         updateTransitionWakeLock();
-        updateNotification();
+        boolean foregroundStart = intent != null && ACTION_START_PLAYBACK.equals(intent.getAction());
+        if (foregroundStart && (player.currentSong() == null
+                || (intent.getLongExtra(EXTRA_GENERATION, -1) != generation
+                && player.getState() != MusicPlayer.State.PLAYING
+                && player.getState() != MusicPlayer.State.LOADING))) {
+            // A close or clear overtook this request. Satisfy Android's foreground
+            // contract without recreating a paused media card or pausing a newer song.
+            startForeground(NOTIFICATION_ID, new NotificationCompat.Builder(this, CHANNEL_ID)
+                    .setSmallIcon(R.drawable.ic_stat_music)
+                    .setContentTitle(getApplicationInfo().loadLabel(getPackageManager()))
+                    .setOnlyAlertOnce(true).build());
+            notificationShowing = false;
+            stopForeground(true);
+            stopSelfResult(startId);
+            return START_NOT_STICKY;
+        }
+        updateNotification(foregroundStart);
         return START_NOT_STICKY;
     }
 
     @Override
     public void onDestroy() {
+        notificationShowing = false;
         if (desktopLyrics != null) desktopLyrics.close();
         player.removeCallback(this);
-        coverExecutor.shutdownNow();
+        cancelCover();
         if (mediaSession != null) {
             mediaSession.release();
             mediaSession = null;
@@ -126,8 +147,11 @@ public class MusicService extends Service implements MusicPlayer.Callback {
 
     /** 关闭播放器通知:暂停保留队列,撤销通知与前台状态,停服务。 */
     private void closePlayback() {
+        generation++;
         DesktopLyricsSettings.get(this).edit().putBoolean(DesktopLyricsSettings.ENABLED, false).apply();
+        player.setSleepMode(MusicPlayer.SleepMode.OFF);
         player.pause();
+        cancelCover();
         notificationShowing = false;
         notificationManager.cancel(NOTIFICATION_ID);
         stopForeground(true);
@@ -172,7 +196,7 @@ public class MusicService extends Service implements MusicPlayer.Callback {
 
             @Override
             public void onSeekTo(long pos) {
-                player.seekTo((int) pos);
+                player.seekTo((int) Math.min(Integer.MAX_VALUE, Math.max(0L, pos)));
                 syncPlaybackState();
             }
 
@@ -204,7 +228,7 @@ public class MusicService extends Service implements MusicPlayer.Callback {
                         | PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS | PlaybackStateCompat.ACTION_SEEK_TO
                         | PlaybackStateCompat.ACTION_STOP)
                 .setState(playing ? PlaybackStateCompat.STATE_PLAYING : PlaybackStateCompat.STATE_PAUSED,
-                        position, playing ? 1f : 0f);
+                        position, playing ? player.getPlaybackSpeed() : 0f);
         // Android 13+ derives media buttons from PlaybackState rather than notification actions.
         if (DesktopLyricsSettings.get(this).getBoolean(DesktopLyricsSettings.ENABLED, false)) {
             psb.addCustomAction(ACTION_UNLOCK_LYRICS, getString(R.string.desktop_lyrics_unlock),
@@ -225,20 +249,36 @@ public class MusicService extends Service implements MusicPlayer.Callback {
     }
 
     private void updateNotification() {
+        updateNotification(false);
+    }
+
+    private void updateNotification(boolean foregroundStart) {
         SongInfo song = player.currentSong();
         if (song == null) {
+            cancelCover();
             notificationShowing = false;
+            if (mediaSession != null) {
+                mediaSession.setPlaybackState(new PlaybackStateCompat.Builder()
+                        .setState(PlaybackStateCompat.STATE_STOPPED, 0, 0).build());
+                mediaSession.setMetadata(null);
+                mediaSession.setActive(false);
+            }
             stopForeground(true);
             notificationManager.cancel(NOTIFICATION_ID);
+            stopSelf();
             return;
         }
+        if (mediaSession != null && !mediaSession.isActive()) mediaSession.setActive(true);
 
         boolean isPlaying = player.getState() == MusicPlayer.State.PLAYING;
         boolean keepForeground = isPlaying || player.getState() == MusicPlayer.State.LOADING;
 
         // 切歌则作废旧封面并异步加载新封面
-        String key = song.hash != null ? song.hash : String.valueOf(song.title);
-        if (!key.equals(coverSongKey)) {
+        String key = (song.hash == null || song.hash.isEmpty() ? String.valueOf(song.title) : song.hash)
+                + "\n" + song.imgUrl;
+        if (!key.equals(coverSongKey) || (retryCoverAfter > 0
+                && android.os.SystemClock.elapsedRealtime() >= retryCoverAfter)) {
+            cancelCover();
             coverSongKey = key;
             coverBitmap.set(null);
             loadCoverAsync(song);
@@ -277,11 +317,13 @@ public class MusicService extends Service implements MusicPlayer.Callback {
             builder.addAction(R.drawable.ic_more_desktop_lyrics, getString(R.string.desktop_lyrics_unlock),
                     servicePending(ACTION_UNLOCK_LYRICS, 5));
         }
-        if (keepForeground) {
-            startForeground(NOTIFICATION_ID, builder.build());
-        } else {
+        // A pause may win before the start command arrives. Acknowledge the foreground
+        // request even then, and immediately return to the normal paused notification.
+        android.app.Notification notification = builder.build();
+        if (keepForeground || foregroundStart) startForeground(NOTIFICATION_ID, notification);
+        if (!keepForeground) {
             stopForeground(false);
-            notificationManager.notify(NOTIFICATION_ID, builder.build());
+            notificationManager.notify(NOTIFICATION_ID, notification);
         }
         notificationShowing = true;
         syncMetadata(song);
@@ -294,32 +336,30 @@ public class MusicService extends Service implements MusicPlayer.Callback {
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
 
-    private void loadCoverAsync(final SongInfo song) {
-        final String url = song.imgUrl;
-        final String key = coverSongKey;
+    private void cancelCover() {
+        if (coverRequest != null) coverRequest.cancel();
+        coverRequest = null;
+        retryCoverAfter = 0;
+        coverSongKey = null;
+        coverBitmap.set(null);
+    }
+
+    private void loadCoverAsync(SongInfo song) {
+        String url = song.imgUrl;
+        String key = coverSongKey;
+        long owner = generation;
         if (url == null || url.isEmpty()) return;
-        coverExecutor.execute(() -> {
-            HttpURLConnection conn = null;
-            try {
-                conn = (HttpURLConnection) new URL(url).openConnection();
-                conn.setConnectTimeout(8000);
-                conn.setReadTimeout(8000);
-                InputStream input = conn.getInputStream();
-                BitmapFactory.Options opts = new BitmapFactory.Options();
-                opts.inSampleSize = 4; // 通知封面较小,解码 1/4 足够且省内存
-                Bitmap raw = BitmapFactory.decodeStream(input, null, opts);
-                if (raw != null && key.equals(coverSongKey)) {
-                    int side = Math.min(raw.getWidth(), raw.getHeight());
-                    Bitmap square = Bitmap.createBitmap(raw,
-                            (raw.getWidth() - side) / 2, (raw.getHeight() - side) / 2, side, side);
-                    coverBitmap.set(roundCorners(square, 26));
-                    if (notificationShowing) updateNotification(); // 回填封面
-                }
-            } catch (Exception ignored) {
-                // 封面加载失败保持无封面(系统用默认图)
-            } finally {
-                if (conn != null) conn.disconnect();
+        coverRequest = MusicCoverLoader.load(url, 256, raw -> {
+            if (!notificationShowing || generation != owner || !key.equals(coverSongKey)) return;
+            if (raw == null) {
+                retryCoverAfter = android.os.SystemClock.elapsedRealtime() + 30_000L;
+                return;
             }
+            int side = Math.min(raw.getWidth(), raw.getHeight());
+            Bitmap square = Bitmap.createBitmap(raw,
+                    (raw.getWidth() - side) / 2, (raw.getHeight() - side) / 2, side, side);
+            coverBitmap.set(roundCorners(square, 26));
+            updateNotification();
         });
     }
 

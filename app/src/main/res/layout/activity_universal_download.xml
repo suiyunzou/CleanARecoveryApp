@@ -1,298 +1,156 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    android:layout_width="match_parent"
-    android:layout_height="match_parent"
-    android:background="@color/background_app"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:orientation="vertical" android:background="@color/core_bg"
+    android:id="@+id/core_download_root"
+    android:descendantFocusability="beforeDescendants"
     android:fitsSystemWindows="true"
-    android:orientation="vertical">
+    android:focusable="true" android:focusableInTouchMode="true">
 
-    <!-- Toolbar -->
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:gravity="center_vertical"
-        android:minHeight="@dimen/toolbar_height"
-        android:orientation="horizontal"
-        android:paddingStart="@dimen/space_sm"
-        android:paddingEnd="@dimen/space_sm">
-
-        <ImageButton
-            android:id="@+id/universal_back_button"
-            android:layout_width="48dp"
-            android:layout_height="48dp"
-            android:background="@drawable/bg_icon_button"
-            android:contentDescription="@string/button_back"
-            android:padding="12dp"
-            android:scaleType="centerInside"
-            android:src="@drawable/ic_back" />
-
-        <TextView
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:paddingStart="@dimen/space_sm"
-            android:text="@string/universal_download_title"
-            android:textColor="@color/text_primary"
-            android:textSize="@dimen/text_section"
-            android:textStyle="bold" />
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:orientation="horizontal" android:gravity="center_vertical"
+        android:paddingHorizontal="4dp" android:minHeight="52dp">
+        <ImageButton android:id="@+id/core_nav_open" style="@style/CoreDrawerIcon" />
+        <TextView android:layout_width="0dp" android:layout_marginStart="4dp" android:maxLines="1" android:ellipsize="end" android:layout_weight="1" android:layout_height="wrap_content"
+            android:text="@string/core_download_title" android:textSize="24sp"
+            android:textColor="@color/core_text" android:textStyle="bold"/>
+        <ImageButton android:id="@+id/core_web_downloads" style="@style/CoreToolbarIcon"
+            android:contentDescription="@string/core_web_downloads" android:src="@drawable/ic_via_library_folder"/>
+        <ImageButton android:id="@+id/core_download_engine" style="@style/CoreToolbarIcon"
+            android:contentDescription="@string/core_download_engine" android:src="@drawable/ic_via_refresh"/>
     </LinearLayout>
 
-    <ScrollView
-        android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_weight="1"
-        android:fillViewport="true">
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="vertical"
-            android:padding="16dp">
-
-            <!-- URL input card -->
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:background="@drawable/bg_download_card"
-                android:elevation="0dp"
-                android:orientation="vertical"
-                android:padding="@dimen/space_lg">
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="链接"
-                    android:textColor="@color/text_primary"
-                    android:textSize="@dimen/text_section"
-                    android:textStyle="bold" />
-
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="12dp"
-                    android:background="@drawable/bg_input_field"
-                    android:gravity="top"
-                    android:orientation="horizontal">
-
-                    <EditText
-                        android:id="@+id/universal_url_input"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:background="@android:color/transparent"
-                        android:hint="粘贴链接或分享文案"
-                        android:gravity="top|start"
-                        android:inputType="textUri"
-                        android:singleLine="true"
-                        android:scrollHorizontally="true"
-                        android:maxLines="1"
-                        android:minHeight="48dp"
-                        android:padding="12dp"
-                        android:textColor="@color/text_primary"
-                        android:textColorHint="@color/text_muted"
-                        android:textSize="@dimen/text_body" />
-
-                    <LinearLayout
-                        android:layout_width="48dp"
-                        android:layout_height="wrap_content"
-                        android:orientation="vertical">
-                        <ImageButton
-                            android:id="@+id/universal_paste_button"
-                            android:layout_width="48dp"
-                            android:layout_height="48dp"
-                            android:background="?android:attr/selectableItemBackgroundBorderless"
-                            android:padding="14dp"
-                            android:src="@drawable/ic_download_paste"
-                            android:tint="@color/text_secondary"
-                            android:contentDescription="粘贴链接" />
-                        <ImageButton
-                            android:id="@+id/universal_clear_button"
-                            android:layout_width="48dp"
-                            android:layout_height="48dp"
-                            android:background="?android:attr/selectableItemBackgroundBorderless"
-                            android:padding="14dp"
-                            android:src="@drawable/ic_close"
-                            android:tint="@color/text_secondary"
-                            android:contentDescription="清空输入" />
-                    </LinearLayout>
-                </LinearLayout>
-
-                <Button
-                    android:id="@+id/universal_download_button"
-                    android:layout_width="match_parent"
-                    android:layout_height="48dp"
-                    android:layout_marginTop="8dp"
-                    android:background="@drawable/bg_button_primary"
-                    android:backgroundTint="@color/text_primary"
-                    android:text="@string/universal_download_action"
-                    android:textAllCaps="false"
-                    android:textColor="@color/surface_card"
-                    android:textSize="@dimen/text_body"
-                    android:textStyle="bold" />
-            </LinearLayout>
-
-            <!-- Quality selection card (hidden until URL is submitted) -->
-            <LinearLayout
-                android:id="@+id/universal_quality_card"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/space_md"
-                android:background="@drawable/bg_download_card"
-                android:elevation="0dp"
-                android:orientation="vertical"
-                android:padding="@dimen/space_lg"
-                android:visibility="gone">
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="@string/universal_download_quality_title"
-                    android:textColor="@color/text_primary"
-                    android:textSize="@dimen/text_section"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/universal_quality_video_title"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="@dimen/space_md"
-                    android:text="@string/universal_download_video_quality"
-                    android:textColor="@color/text_secondary"
-                    android:textSize="@dimen/text_caption"
-                    android:textStyle="bold" />
-
-                <RadioGroup
-                    android:id="@+id/universal_quality_video_group"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="@dimen/space_xs" />
-
-                <TextView
-                    android:id="@+id/universal_quality_audio_title"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="@dimen/space_md"
-                    android:text="@string/universal_download_audio_quality"
-                    android:textColor="@color/text_secondary"
-                    android:textSize="@dimen/text_caption"
-                    android:textStyle="bold" />
-
-                <RadioGroup
-                    android:id="@+id/universal_quality_audio_group"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="@dimen/space_xs" />
-
-                <Button
-                    android:id="@+id/universal_start_download_button"
-                    android:layout_width="match_parent"
-                    android:layout_height="48dp"
-                    android:layout_marginTop="8dp"
-                    android:background="@drawable/bg_button_primary"
-                    android:backgroundTint="@color/text_primary"
-                    android:text="@string/universal_download_start"
-                    android:textAllCaps="false"
-                    android:textColor="@color/surface_card"
-                    android:textSize="@dimen/text_body"
-                    android:textStyle="bold" />
-            </LinearLayout>
-
-            <!-- Status / progress card (hidden until download starts) -->
-            <LinearLayout
-                android:id="@+id/universal_status_card"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/space_md"
-                android:background="@drawable/bg_download_card"
-                android:elevation="0dp"
-                android:orientation="vertical"
-                android:padding="@dimen/space_lg"
-                android:visibility="gone">
-
-                <TextView
-                    android:id="@+id/universal_status_title"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="@string/universal_download_status"
-                    android:textColor="@color/text_primary"
-                    android:textSize="@dimen/text_section"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/universal_status_message"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="@dimen/space_sm"
-                    android:textColor="@color/text_secondary"
-                    android:textSize="@dimen/text_body" />
-
-                <ProgressBar
-                    android:id="@+id/universal_progress_bar"
-                    style="?android:attr/progressBarStyleHorizontal"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="@dimen/space_md"
-                    android:indeterminate="false"
-                    android:max="100"
-                    android:progress="0" />
-
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="@dimen/space_xs"
-                    android:orientation="horizontal">
-
-                    <TextView
-                        android:id="@+id/universal_progress_text"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:textColor="@color/text_muted"
-                        android:textSize="@dimen/text_caption" />
-
-                    <TextView
-                        android:id="@+id/universal_speed_text"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:textColor="@color/text_muted"
-                        android:textSize="@dimen/text_caption"
-                        android:visibility="gone" />
-                </LinearLayout>
-
-                <LinearLayout
-                    android:id="@+id/universal_action_buttons"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="@dimen/space_md"
-                    android:orientation="horizontal"
-                    android:visibility="gone">
-
-                    <ImageButton
-                        android:id="@+id/universal_pause_button"
-                        android:layout_width="48dp"
-                        android:layout_height="48dp"
-                        android:padding="14dp"
+    <ScrollView android:layout_width="match_parent" android:layout_height="0dp"
+        android:layout_weight="1" android:fillViewport="true" android:scrollbars="none" android:clipToPadding="false">
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:orientation="vertical" android:paddingStart="18dp" android:paddingEnd="18dp"
+            android:paddingTop="12dp" android:paddingBottom="16dp">
+            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:orientation="vertical" android:background="@drawable/core_group_bg"
+                android:paddingStart="14dp" android:paddingEnd="8dp" android:clipToOutline="true">
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                    android:orientation="horizontal" android:gravity="center_vertical">
+                    <ImageView android:layout_width="22dp" android:layout_height="22dp"
+                        android:importantForAccessibility="no" android:layout_marginEnd="10dp"
+                        android:tint="@color/core_secondary" android:src="@drawable/ic_link_chain"/>
+                    <EditText android:id="@+id/universal_url_input"
+                        android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
+                        android:minHeight="58dp" android:maxLines="4" android:maxLength="65536"
+                        android:inputType="textMultiLine|textNoSuggestions|textUri"
+                        android:background="@null" android:paddingTop="10dp" android:paddingBottom="10dp"
+                        android:hint="@string/core_download_input" android:textSize="15sp"
+                        android:textColor="@color/core_text" android:textColorHint="@color/core_secondary"/>
+                    <ImageButton android:id="@+id/universal_paste_button" style="@style/CoreToolbarIcon"
+                        android:contentDescription="@string/core_download_paste"
+                        android:tint="@color/core_accent" android:src="@drawable/ic_download_paste"/>
+                    <ImageButton android:id="@+id/universal_clear_button" style="@style/CoreToolbarIcon"
+                        android:visibility="gone" android:padding="15dp"
+                        android:contentDescription="@string/core_download_clear"
+                        android:tint="@color/core_secondary" android:src="@drawable/ic_close"/>
+                    <ImageButton android:id="@+id/universal_download_button"
+                        android:layout_width="48dp" android:layout_height="48dp" android:visibility="gone"
                         android:background="?android:attr/selectableItemBackgroundBorderless"
-                        android:src="@drawable/ic_pause"
-                        android:tint="@color/text_secondary"
-                        android:contentDescription="暂停下载" />
-
-                    <View
-                        android:layout_width="@dimen/space_sm"
-                        android:layout_height="0dp" />
-
-                    <ImageButton
-                        android:id="@+id/universal_cancel_button"
-                        android:layout_width="48dp"
-                        android:layout_height="48dp"
-                        android:padding="14dp"
-                        android:background="?android:attr/selectableItemBackgroundBorderless"
-                        android:src="@drawable/ic_close"
-                        android:tint="@color/text_secondary"
-                        android:contentDescription="取消下载" />
+                        android:contentDescription="@string/core_download_resolve"
+                        android:src="@drawable/ic_submit_link"/>
+                </LinearLayout>
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                    android:gravity="center_vertical" android:orientation="horizontal">
+                    <TextView android:id="@+id/core_download_draft"
+                        android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
+                        android:visibility="gone" android:paddingBottom="6dp" android:textSize="14sp"
+                        android:textColor="@color/core_secondary"/>
+                    <ImageButton android:id="@+id/core_download_swap" style="@style/CoreToolbarIcon"
+                        android:src="@drawable/ic_swap" android:visibility="gone"
+                        android:contentDescription="@string/core_download_to_batch"
+                        android:tint="@color/core_accent"/>
+                </LinearLayout>
+                <View android:layout_width="match_parent" android:layout_height="1px" android:background="@color/core_line"/>
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                    android:orientation="horizontal" android:gravity="center_vertical">
+                    <ImageView android:layout_width="22dp" android:layout_height="22dp" android:layout_marginEnd="10dp"
+                        android:importantForAccessibility="no" android:tint="@color/core_secondary"
+                        android:src="@drawable/ic_via_library_folder"/>
+                    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                        android:text="@string/core_download_folder" android:textSize="15sp" android:textColor="@color/core_text"/>
+                    <TextView android:id="@+id/core_download_directory"
+                        android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
+                        android:minHeight="52dp" android:gravity="end|center_vertical" android:paddingStart="12dp"
+                        android:paddingEnd="4dp" android:paddingTop="8dp" android:paddingBottom="8dp"
+                        android:drawableEnd="@drawable/ic_chevron_right" android:drawablePadding="4dp"
+                        android:drawableTint="@color/core_secondary" android:maxLines="1" android:ellipsize="middle"
+                        android:textSize="15sp" android:textColor="@color/core_secondary"
+                        android:background="?android:attr/selectableItemBackground"/>
                 </LinearLayout>
             </LinearLayout>
-
+            <LinearLayout android:id="@+id/core_download_empty"
+                android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_weight="1"
+                android:orientation="vertical" android:visibility="gone" android:gravity="center"
+                android:paddingTop="18dp" android:paddingBottom="46dp">
+                <ImageView android:layout_width="132dp" android:layout_height="110dp"
+                    android:importantForAccessibility="no" android:src="@drawable/ill_video_queue"/>
+                <TextView android:id="@+id/core_download_empty_title"
+                    android:layout_width="wrap_content" android:layout_height="wrap_content"
+                    android:text="@string/core_download_empty" android:textColor="@color/core_text"
+                    android:gravity="center" android:textSize="17sp" android:textStyle="bold"/>
+                <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp" android:text="@string/core_download_links"
+                    android:textColor="@color/core_secondary" android:gravity="center" android:textSize="14sp"/>
+            </LinearLayout>
+            <TextView android:id="@+id/core_download_list_title"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:layout_marginTop="20dp" android:layout_marginBottom="8dp" android:visibility="gone"
+                android:text="@string/core_download_list" android:textSize="17sp" android:textStyle="bold"
+                android:textColor="@color/core_text"/>
+            <LinearLayout android:id="@+id/universal_quality_card"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:orientation="vertical"/>
         </LinearLayout>
     </ScrollView>
+
+    <LinearLayout android:id="@+id/universal_status_card"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:orientation="vertical" android:background="@color/core_surface"
+        android:paddingStart="18dp" android:paddingEnd="18dp" android:paddingTop="8dp" android:paddingBottom="8dp">
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:gravity="center_vertical" android:orientation="horizontal">
+            <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content"
+                android:layout_weight="1" android:orientation="vertical">
+                <TextView android:id="@+id/universal_status_message"
+                    android:layout_width="match_parent" android:layout_height="wrap_content"
+                    android:textSize="14sp" android:textColor="@color/core_text" android:maxLines="3"
+                    android:ellipsize="end" android:accessibilityLiveRegion="polite"/>
+                <TextView android:id="@+id/universal_progress_text"
+                    android:layout_width="match_parent" android:layout_height="wrap_content"
+                    android:textSize="13sp" android:textColor="@color/core_secondary"/>
+                <ProgressBar android:id="@+id/universal_progress_bar"
+                    style="?android:attr/progressBarStyleHorizontal"
+                    android:layout_width="match_parent" android:layout_height="8dp"
+                    android:progressTint="@color/core_accent" android:indeterminateTint="@color/core_accent"
+                    android:max="100"/>
+            </LinearLayout>
+            <Button android:id="@+id/core_download_retry"
+                android:layout_width="wrap_content" android:layout_height="wrap_content" android:minHeight="48dp"
+                android:background="?android:attr/selectableItemBackground" android:textColor="@color/core_accent"
+                android:text="@string/core_download_retry" android:textAllCaps="false"/>
+            <LinearLayout android:id="@+id/universal_action_buttons"
+                android:layout_width="wrap_content" android:layout_height="wrap_content" android:orientation="horizontal">
+                <ImageButton android:id="@+id/universal_pause_button"
+                    android:layout_width="48dp" android:layout_height="48dp" android:src="@drawable/ic_pause"
+                    android:contentDescription="@string/core_download_pause" android:tint="@color/core_accent"
+                    android:background="?android:attr/selectableItemBackgroundBorderless"/>
+                <ImageButton android:id="@+id/universal_cancel_button"
+                    android:layout_width="48dp" android:layout_height="48dp" android:src="@drawable/ic_close"
+                    android:contentDescription="@string/core_download_cancel" android:tint="@color/core_secondary"
+                    android:background="?android:attr/selectableItemBackgroundBorderless"/>
+            </LinearLayout>
+        </LinearLayout>
+        <TextView android:id="@+id/universal_start_download_button"
+            android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:layout_gravity="end" android:gravity="center_vertical" android:minHeight="48dp"
+            android:drawableStart="@drawable/core_ic_download" android:drawablePadding="8dp"
+            android:drawableTint="@color/core_accent" android:paddingHorizontal="10dp"
+            android:background="@drawable/core_download_action" android:textColor="@color/core_accent"
+            android:text="@string/core_download_start" android:textAllCaps="false" android:textStyle="bold"
+            android:textSize="16sp"/>
+    </LinearLayout>
 </LinearLayout>

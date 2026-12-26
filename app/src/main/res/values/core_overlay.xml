@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="core_overlay_title">Desktop lyrics</string>
+    <string name="core_overlay_explain">Allow display over other apps to keep lyrics visible when you leave the player. Music also plays without this permission.</string>
+    <string name="core_overlay_on">Allowed</string>
+    <string name="core_overlay_off">Not allowed</string>
+    <string name="core_overlay_manual">Open system settings and choose Display over other apps.</string>
+    <string name="core_overlay_wait">Waiting for system settings</string>
+    <string name="core_overlay_skip">Not now</string>
+    <string name="core_overlay_request">Open settings</string>
+    <string name="core_overlay_done">Done</string>
+</resources>

@@ -15,8 +15,10 @@ public final class TiltGlassController implements Application.ActivityLifecycleC
         SharedPreferences.OnSharedPreferenceChangeListener {
     private static TiltGlassController instance;
     private final Application app;
-    private final SensorManager sensors;
-    private final Sensor sensor;
+    private SensorManager sensors;
+    private Sensor sensor;
+    private boolean checkedSensors;
+    private BrowserPrefs browserPrefs;
     private final TiltGlassPrefs prefs;
     private final Handler handler=new Handler(Looper.getMainLooper());
     private final Map<View,TiltGlassRenderer> renderers=new WeakHashMap<>();
@@ -31,20 +33,35 @@ public final class TiltGlassController implements Application.ActivityLifecycleC
     private String failure="";
 
     private TiltGlassController(Application application) {
-        app=application; prefs=new TiltGlassPrefs(app); sensors=app.getSystemService(SensorManager.class);
-        Sensor preferred=sensors.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR);
-        if(preferred==null) preferred=sensors.getDefaultSensor(Sensor.TYPE_GRAVITY);
-        sensor=preferred!=null ? preferred : sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+        app=application; prefs=new TiltGlassPrefs(app);
         app.getSharedPreferences(TiltGlassPrefs.NAME,0).registerOnSharedPreferenceChangeListener(this);
         app.registerActivityLifecycleCallbacks(this);
     }
     public static void initialize(Application app) { if(instance==null) instance=new TiltGlassController(app); }
     public static TiltGlassController get() { return instance; }
-    public boolean supported() { return Build.VERSION.SDK_INT>=31 && sensor!=null; }
+    public boolean supported() {
+        if (Build.VERSION.SDK_INT < 31) return false;
+        if (!checkedSensors) {
+            checkedSensors = true;
+            sensors = app.getSystemService(SensorManager.class);
+            if (sensors == null) return false;
+            sensor = sensors.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR);
+            if (sensor == null) sensor = sensors.getDefaultSensor(Sensor.TYPE_GRAVITY);
+            if (sensor == null) sensor = sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+        }
+        return sensor != null;
+    }
+
+    private boolean motionAllowed() {
+        ActivityManager devices = app.getSystemService(ActivityManager.class);
+        return (devices == null || !devices.isLowRamDevice())
+                && Build.VERSION.SDK_INT >= 31 && android.animation.ValueAnimator.areAnimatorsEnabled();
+    }
     public String status() {
         if(Build.VERSION.SDK_INT<31) return "实时渐进虚化需要 Android 12 或更新版本";
-        if(sensor==null) return "本机没有可用的重力或加速度传感器";
         if(!prefs.enabled()) return "已关闭 · 所有页面恢复清晰";
+        if(!motionAllowed()) return "受系统动画或内存设置限制，已保持清晰";
+        if(!supported()) return "本机没有可用的重力或加速度传感器";
         if(!failure.isEmpty()) return failure;
         if(!hasSample || SystemClock.elapsedRealtime()-lastSampleMs>1500) return "等待姿态传感器";
         if(current.amount()<.03f) return "基准姿态 · 画面清晰";
@@ -66,14 +83,14 @@ public final class TiltGlassController implements Application.ActivityLifecycleC
         updateListening();
     }
     private void updateListening() {
-        boolean wanted=supported() && prefs.enabled() && active.get()!=null;
+        boolean wanted=active.get()!=null && prefs.enabled() && motionAllowed() && supported();
         if(wanted && !listening) {
             hasSample=false; failure="";
             try { listening=sensors.registerListener(this,sensor,20000); }
             catch(RuntimeException e) { listening=false; }
             if(!listening) failure="姿态传感器不可用，已保持清晰";
             if(listening) { model.reset(); lastDiscovery=0; handler.post(frame); }
-        } else if(!wanted) {
+        } else if(!wanted && listening) {
             sensors.unregisterListener(this); listening=false; hasSample=false; model.reset();
             handler.removeCallbacks(frame); clear();
         }
@@ -105,10 +122,11 @@ public final class TiltGlassController implements Application.ActivityLifecycleC
                     : new TiltGlassModel.Tilt(0,0);
             current=model.smooth(target,now);
             if(now-lastDiscovery>=250) { discover(); lastDiscovery=now; }
-            boolean night=new BrowserPrefs(app).nightMode();
+            if (browserPrefs == null) browserPrefs = new BrowserPrefs(app);
+            boolean night=browserPrefs.nightMode();
             for(Map.Entry<View,TiltGlassRenderer> entry:new ArrayList<>(renderers.entrySet())) {
                 View view=entry.getKey();
-                if(view!=null && view.isAttachedToWindow()) entry.getValue().apply(view,current,prefs.strength(),night);
+                if(view!=null && view.isShown() && view.getWindowVisibility() == View.VISIBLE) entry.getValue().apply(view,current,prefs.strength(),night);
             }
             handler.postDelayed(this,33);
         }
@@ -119,7 +137,7 @@ public final class TiltGlassController implements Application.ActivityLifecycleC
         for(View window:WindowInspector.getGlobalWindowViews()) {
             View content=window.findViewById(android.R.id.content);
             if(content==null) content=window;
-            if(content.isAttachedToWindow() && content.isHardwareAccelerated()) {
+            if(content.isShown() && content.getWindowVisibility()==View.VISIBLE && content.isHardwareAccelerated()) {
                 live.add(content);
                 if(!renderers.containsKey(content)) renderers.put(content,new TiltGlassRenderer());
             }

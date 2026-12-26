@@ -4,8 +4,9 @@ import com.example.cleanrecovery.R;
 import com.example.cleanrecovery.recovery.RecoveryOutputPaths;
 import com.example.cleanrecovery.recovery.RecoveryType;
 import com.example.cleanrecovery.recycle.RecycleBin;
+import com.example.cleanrecovery.recycle.FileOperation;
+import com.example.cleanrecovery.util.PathManager;
 import com.example.cleanrecovery.ui.adapter.FileBrowserAdapter;
-import com.example.cleanrecovery.ui.widget.AppBottomNavBinder;
 import com.example.cleanrecovery.ui.widget.FileBrowserMime;
 import com.example.cleanrecovery.ui.widget.SystemUiHelper;
 
@@ -52,10 +53,7 @@ import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
-import java.nio.channels.FileChannel;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -64,6 +62,8 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public final class FileBrowserActivity extends Activity {
     public static final String EXTRA_INITIAL_PATH = "com.example.cleanrecovery.extra.INITIAL_PATH";
@@ -120,13 +120,18 @@ public final class FileBrowserActivity extends Activity {
         }
     };
     private View undoSnackbarView;
+    private final ExecutorService fileOperations = Executors.newSingleThreadExecutor();
+    private boolean fileOperationInProgress;
+    private volatile boolean stopRequested;
+    private volatile int directoryVersion;
+    private AlertDialog operationDialog;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         SystemUiHelper.apply(this);
         setContentView(R.layout.activity_file_browser);
-        AppBottomNavBinder.bind(this, AppBottomNavBinder.Tab.FOLDER);
+        AppStartup.bindNavigation(this);
 
         toolbar = findViewById(R.id.file_browser_toolbar);
         multiSelectBar = findViewById(R.id.file_browser_multiselect_bar);
@@ -203,6 +208,11 @@ public final class FileBrowserActivity extends Activity {
     protected void onDestroy() {
         downloadHintHandler.removeCallbacks(hideDownloadHintRunnable);
         locateHighlightHandler.removeCallbacksAndMessages(null);
+        removeUndoSnackbar();
+        directoryVersion++;
+        stopRequested = true;
+        if (operationDialog != null) operationDialog.dismiss();
+        fileOperations.shutdown();
         super.onDestroy();
     }
 
@@ -355,26 +365,42 @@ public final class FileBrowserActivity extends Activity {
     }
 
     private void reloadEntries() {
+        int version = ++directoryVersion;
+        final File folder = currentDir;
+        final boolean hidden = showHiddenFiles;
         allEntries.clear();
-        if (currentDir == null) {
-            applyFilterAndSort();
+        entries.clear();
+        adapter.notifyDataSetChanged();
+        if (folder == null) {
+            updateEmptyState();
             return;
         }
-
-        File[] children = currentDir.listFiles();
-        if (children != null) {
-            for (File child : children) {
-                if (!isAccessible(child)) {
-                    continue;
-                }
-                if (!showHiddenFiles && child.getName().startsWith(".")) {
-                    continue;
-                }
-                allEntries.add(FileEntry.from(child));
+        fileOperations.execute(() -> {
+            if (version != directoryVersion) return;
+            List<FileEntry> rows = new ArrayList<>();
+            File[] children;
+            try {
+                children = folder.listFiles();
+            } catch (SecurityException denied) {
+                children = null;
             }
-        }
-        suggestedDownloadDir = findSuggestedDownloadDir();
-        applyFilterAndSort();
+            boolean unreadable = children == null;
+            if (children != null) {
+                for (File file : children) {
+                    if (version != directoryVersion) return;
+                    if (!hidden && file.getName().startsWith(".")) continue;
+                    if (isAccessible(file)) rows.add(FileEntry.from(file));
+                }
+            }
+            File suggestion = findSuggestedDownloadDir();
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed() || version != directoryVersion) return;
+                allEntries.addAll(rows);
+                suggestedDownloadDir = suggestion;
+                applyFilterAndSort();
+                if (unreadable) emptyLabel.setText(R.string.file_browser_unreadable);
+            });
+        });
     }
 
     private void applyFilterAndSort() {
@@ -425,7 +451,7 @@ public final class FileBrowserActivity extends Activity {
         }
         downloadHintClose.setVisibility(View.VISIBLE);
         downloadHintTitle.setText(R.string.file_browser_download_hint_title);
-        downloadHintMessage.setText(R.string.file_browser_download_hint_message);
+        downloadHintMessage.setText(R.string.core_recovery_recent);
         downloadHintAction.setText(R.string.file_browser_recent_downloads_action);
     }
 
@@ -438,7 +464,7 @@ public final class FileBrowserActivity extends Activity {
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
-                        showRecentDownloadsDialog(results);
+                        if (!isFinishing() && !isDestroyed()) showRecentDownloadsDialog(results);
                     }
                 });
             }
@@ -448,7 +474,7 @@ public final class FileBrowserActivity extends Activity {
     private void showRecentDownloadsDialog(final List<RecentDownloadCandidate> results) {
         if (results.isEmpty()) {
             new AlertDialog.Builder(this)
-                    .setTitle(R.string.file_browser_recent_downloads_title)
+                    .setTitle(R.string.core_recovery_recent)
                     .setMessage(R.string.file_browser_recent_downloads_empty)
                     .setNegativeButton(android.R.string.ok, null)
                     .show();
@@ -472,7 +498,7 @@ public final class FileBrowserActivity extends Activity {
         }));
 
         dialogRef[0] = new AlertDialog.Builder(this)
-                .setTitle(R.string.file_browser_recent_downloads_title)
+                .setTitle(R.string.core_recovery_recent)
                 .setView(recyclerView)
                 .setNegativeButton(android.R.string.cancel, null)
                 .create();
@@ -787,9 +813,13 @@ public final class FileBrowserActivity extends Activity {
             return;
         }
         final int position = targetPosition;
+        final int version = directoryVersion;
+        final FileEntry selected = entries.get(position);
         listView.post(new Runnable() {
             @Override
             public void run() {
+                if (version != directoryVersion || isFinishing() || isDestroyed()
+                        || position >= entries.size() || entries.get(position) != selected) return;
                 listView.scrollToPosition(position);
                 adapter.setHighlightedPath(entries.get(position).file.getAbsolutePath());
                 locateHighlightHandler.removeCallbacksAndMessages(null);
@@ -1080,66 +1110,11 @@ public final class FileBrowserActivity extends Activity {
     }
 
     private void confirmBatchDelete() {
-        final Set<String> selectedPaths = adapter.getSelectedPaths();
-        if (selectedPaths.isEmpty()) {
-            return;
-        }
-        new AlertDialog.Builder(this)
-                .setTitle(R.string.file_browser_delete)
-                .setMessage(getString(R.string.file_browser_batch_delete_confirm, selectedPaths.size()))
-                .setPositiveButton(R.string.file_browser_delete, new DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(DialogInterface dialog, int which) {
-                        batchDelete(selectedPaths);
-                    }
-                })
-                .setNegativeButton(android.R.string.cancel, null)
-                .show();
+        preflight(adapter.getSelectedPaths(), FileOperation.Kind.TRASH);
     }
 
     private void batchDelete(Set<String> selectedPaths) {
-        final RecycleBin bin = new RecycleBin();
-        final int[] moved = {0};
-        final int[] total = {0};
-        final List<String> deletedNames = new ArrayList<>();
-        for (String path : selectedPaths) {
-            File file = new File(path);
-            if (!canModify(file)) {
-                continue;
-            }
-            if (file.isDirectory()) {
-                // 空目录直接删除，无需进回收站
-                if (isDirectoryEmpty(file) && deleteEmptyDirectory(file)) {
-                    moved[0]++;
-                }
-                continue;
-            }
-            total[0]++;
-            try {
-                if (bin.moveToTrashSync(file)) {
-                    moved[0]++;
-                    deletedNames.add(file.getName());
-                }
-            } catch (IOException ignored) {
-            }
-        }
-        exitMultiSelectMode();
-        reloadEntries();
-        if (moved[0] == 0) {
-            GlassToast.makeText(this, R.string.file_browser_recycle_bin_move_failed, GlassToast.LENGTH_SHORT).show();
-        } else if (total[0] > 0) {
-            // 文件管理 V2：批量删除也支持 Snackbar 撤销
-            showUndoSnackbar(getString(R.string.file_browser_snackbar_deleted),
-                    R.string.file_browser_undo, () -> {
-                        for (String name : deletedNames) {
-                            try {
-                                bin.restoreByNameSync(name);
-                            } catch (IOException ignored) {
-                            }
-                        }
-                        reloadEntries();
-                    });
-        }
+        runOperations(selectedPaths, FileOperation.Kind.TRASH, null);
     }
 
     private void openRecycleBin() {
@@ -1189,67 +1164,79 @@ public final class FileBrowserActivity extends Activity {
         }
     }
 
-    /** 批量移动：弹出目录选择对话框 */
     private void confirmBatchMove() {
-        final Set<String> selectedPaths = adapter.getSelectedPaths();
-        if (selectedPaths.isEmpty()) {
-            return;
-        }
-        if (currentDir == null) {
-            return;
-        }
-        // 列出当前根下所有可写子目录作为候选目标
-        final List<File> candidates = listMoveDestinations();
-        if (candidates.isEmpty()) {
-            GlassToast.makeText(this, R.string.file_browser_move_failed, GlassToast.LENGTH_SHORT).show();
-            return;
-        }
-        final String[] names = new String[candidates.size()];
-        for (int i = 0; i < candidates.size(); i++) {
-            names[i] = candidates.get(i).getAbsolutePath().equals(
-                    Environment.getExternalStorageDirectory().getAbsolutePath())
-                    ? getString(R.string.file_browser_title)
-                    : candidates.get(i).getName();
-        }
-        new AlertDialog.Builder(this)
-                .setTitle(R.string.file_browser_move_to)
-                .setItems(names, (dialog, which) -> {
-                    File dest = candidates.get(which);
-                    performBatchMove(selectedPaths, dest);
-                })
-                .setNegativeButton(android.R.string.cancel, null)
-                .show();
+        preflight(adapter.getSelectedPaths(), FileOperation.Kind.MOVE);
     }
 
-    /** 批量复制：弹出目录选择对话框 */
     private void confirmBatchCopy() {
-        final Set<String> selectedPaths = adapter.getSelectedPaths();
-        if (selectedPaths.isEmpty()) {
+        preflight(adapter.getSelectedPaths(), FileOperation.Kind.COPY);
+    }
+
+    private void preflight(Set<String> selection, FileOperation.Kind kind) {
+        if (selection.isEmpty() || currentDir == null || fileOperationInProgress) return;
+        int version = directoryVersion;
+        Set<String> input = new HashSet<>(selection);
+        fileOperationInProgress = true;
+        fileOperations.execute(() -> {
+            Set<String> supported = new HashSet<>();
+            List<String> unsupported = new ArrayList<>();
+            for (String path : input) {
+                if (version != directoryVersion) break;
+                File file = new File(path);
+                if (canModify(file) && (file.isFile() || (kind != FileOperation.Kind.COPY
+                        && file.isDirectory() && isDirectoryEmpty(file)))) {
+                    supported.add(path);
+                } else {
+                    unsupported.add(file.getName());
+                }
+            }
+            List<File> destinations = kind == FileOperation.Kind.TRASH
+                    ? Collections.emptyList() : listMoveDestinations();
+            runOnUiThread(() -> {
+                if (isDestroyed() || isFinishing()) return;
+                fileOperationInProgress = false;
+                if (version != directoryVersion) return;
+                if (unsupported.isEmpty()) {
+                    chooseOperation(supported, kind, destinations);
+                    return;
+                }
+                AlertDialog.Builder warn = new AlertDialog.Builder(this)
+                        .setTitle(getString(R.string.core_recovery_blockedCount, unsupported.size()))
+                        .setMessage(getString(R.string.core_recovery_blocked, supported.size(),
+                                android.text.TextUtils.join("\n", unsupported.subList(0, Math.min(8, unsupported.size())))))
+                        .setNegativeButton(android.R.string.cancel, null);
+                if (!supported.isEmpty()) warn.setPositiveButton(R.string.core_recovery_action,
+                        (dialog, index) -> chooseOperation(supported, kind, destinations));
+                warn.show();
+            });
+        });
+    }
+
+    private void chooseOperation(Set<String> supported, FileOperation.Kind kind, List<File> destinations) {
+        if (kind == FileOperation.Kind.TRASH) {
+            new AlertDialog.Builder(this).setTitle(R.string.file_browser_delete)
+                    .setMessage(getString(R.string.file_browser_batch_delete_confirm, supported.size()))
+                    .setPositiveButton(R.string.file_browser_delete, (dialog, which) -> batchDelete(supported))
+                    .setNegativeButton(android.R.string.cancel, null).show();
             return;
         }
-        if (currentDir == null) {
+        if (destinations.isEmpty()) {
+            GlassToast.makeText(this, R.string.file_browser_not_writable, GlassToast.LENGTH_SHORT).show();
             return;
         }
-        final List<File> candidates = listMoveDestinations();
-        if (candidates.isEmpty()) {
-            GlassToast.makeText(this, R.string.file_browser_copy_failed, GlassToast.LENGTH_SHORT).show();
-            return;
-        }
-        final String[] names = new String[candidates.size()];
-        for (int i = 0; i < candidates.size(); i++) {
-            names[i] = candidates.get(i).getAbsolutePath().equals(
-                    Environment.getExternalStorageDirectory().getAbsolutePath())
-                    ? getString(R.string.file_browser_title)
-                    : candidates.get(i).getName();
-        }
-        new AlertDialog.Builder(this)
-                .setTitle(R.string.file_browser_copy_to)
+        boolean move = kind == FileOperation.Kind.MOVE;
+        String[] names = new String[destinations.size()];
+        for (int i = 0; i < destinations.size(); i++) names[i] = displayDownloadPath(destinations.get(i));
+        new AlertDialog.Builder(this).setTitle(move ? R.string.file_browser_move_to : R.string.file_browser_copy_to)
                 .setItems(names, (dialog, which) -> {
-                    File dest = candidates.get(which);
-                    performBatchCopy(selectedPaths, dest);
-                })
-                .setNegativeButton(android.R.string.cancel, null)
-                .show();
+                    File destination = destinations.get(which);
+                    new AlertDialog.Builder(this).setTitle(move ? R.string.file_browser_move : R.string.file_browser_copy)
+                            .setMessage(getString(move ? R.string.file_browser_batch_move_confirm
+                                    : R.string.file_browser_batch_copy_confirm, supported.size(), names[which]))
+                            .setPositiveButton(android.R.string.ok,
+                                    (d, i) -> runOperations(supported, kind, destination))
+                            .setNegativeButton(android.R.string.cancel, null).show();
+                }).setNegativeButton(android.R.string.cancel, null).show();
     }
 
     /** 列出可用的移动/复制目标目录（当前根的子目录 + 公共根） */
@@ -1274,75 +1261,115 @@ public final class FileBrowserActivity extends Activity {
         }
     }
 
-    /** 执行批量移动，完成后显示 Snackbar 撤销 */
-    private void performBatchMove(Set<String> selectedPaths, final File dest) {
-        if (dest.equals(currentDir)) {
+    private void runOperations(Set<String> selection, FileOperation.Kind kind, File dest) {
+        if (dest != null && dest.equals(currentDir)) {
             GlassToast.makeText(this, R.string.file_browser_move_same_dir, GlassToast.LENGTH_SHORT).show();
             return;
         }
-        final List<String[]> moved = new ArrayList<>(); // {src, dest}
-        for (String path : selectedPaths) {
-            File src = new File(path);
-            if (!canModify(src)) continue;
-            File target = new File(dest, src.getName());
-            if (target.exists()) {
-                target = uniqueName(target);
-            }
-            if (src.renameTo(target)) {
-                moved.add(new String[]{src.getAbsolutePath(), target.getAbsolutePath()});
-            }
+        if (fileOperationInProgress) {
+            GlassToast.makeText(this, R.string.recycle_operation_busy, GlassToast.LENGTH_SHORT).show();
+            return;
         }
+        removeUndoSnackbar();
+        Set<String> paths = new HashSet<>(selection);
         exitMultiSelectMode();
-        reloadEntries();
-        if (moved.isEmpty()) {
-            GlassToast.makeText(this, R.string.file_browser_move_failed, GlassToast.LENGTH_SHORT).show();
-        } else {
-            showUndoSnackbar(getString(R.string.file_browser_snackbar_moved, dest.getName()),
-                    R.string.file_browser_undo, () -> {
-                        for (String[] pair : moved) {
-                            File back = new File(pair[0]);
-                            File cur = new File(pair[1]);
-                            cur.renameTo(back);
+        fileOperationInProgress = true;
+        stopRequested = false;
+        operationDialog = new AlertDialog.Builder(this)
+                .setMessage(getString(R.string.core_recovery_fileProgress, 0, paths.size()))
+                .setNegativeButton(android.R.string.cancel, (dialog, which) -> stopRequested = true)
+                .setCancelable(false).show();
+        fileOperations.execute(() -> {
+            List<FileOperation> completed = new ArrayList<>();
+            List<String> failedPaths = new ArrayList<>();
+            List<String> reasons = new ArrayList<>();
+            RecycleBin bin = new RecycleBin();
+            int processed = 0;
+            long lastUpdate = 0L;
+            for (String path : paths) {
+                if (stopRequested) break;
+                File source = new File(path);
+                int reason = 0;
+                try {
+                    if (!canModify(source)) {
+                        reason = R.string.file_browser_not_writable;
+                    } else {
+                        File target = dest == null ? null : uniqueName(new File(dest, source.getName()));
+                        completed.add(FileOperation.perform(bin, kind, source, target));
+                    }
+                } catch (RecycleBin.CapacityException full) {
+                    reason = R.string.recycle_no_capacity;
+                } catch (IOException | SecurityException failed) {
+                    reason = R.string.recycle_not_completed;
+                }
+                if (reason != 0) {
+                    failedPaths.add(path);
+                    reasons.add(source.getName() + "\n" + getString(reason));
+                }
+                processed++;
+                long now = android.os.SystemClock.uptimeMillis();
+                if (now - lastUpdate >= 200L) {
+                    lastUpdate = now;
+                    int done = processed;
+                    runOnUiThread(() -> {
+                        if (operationDialog != null && !isFinishing() && !isDestroyed()) {
+                            operationDialog.setMessage(getString(R.string.core_recovery_fileProgress, done, paths.size()));
                         }
-                        reloadEntries();
                     });
-        }
+                }
+            }
+            int unprocessed = paths.size() - processed;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (operationDialog != null) operationDialog.dismiss();
+                operationDialog = null;
+                fileOperationInProgress = false;
+                reloadEntries();
+                if (!reasons.isEmpty() || unprocessed > 0) {
+                    AlertDialog.Builder details = new AlertDialog.Builder(this)
+                            .setTitle(getString(R.string.core_recovery_fileSummary,
+                                    completed.size(), reasons.size(), unprocessed))
+                            .setNegativeButton(android.R.string.ok, null);
+                    if (!reasons.isEmpty()) {
+                        details.setItems(reasons.toArray(new String[0]), (dialog, selected) ->
+                                preflight(Collections.singleton(failedPaths.get(selected)), kind));
+                    }
+                    if (!completed.isEmpty()) {
+                        details.setPositiveButton(R.string.file_browser_undo, (dialog, key) -> undoOperations(bin, completed));
+                    }
+                    details.show();
+                    return;
+                }
+                String message = kind == FileOperation.Kind.TRASH
+                        ? getString(R.string.file_browser_snackbar_deleted)
+                        : getString(kind == FileOperation.Kind.MOVE ? R.string.file_browser_snackbar_moved
+                        : R.string.file_browser_snackbar_copied, dest.getName());
+                showUndoSnackbar(message, R.string.file_browser_undo, () -> undoOperations(bin, completed));
+            });
+        });
     }
 
-    /** 执行批量复制，完成后显示 Snackbar */
-    private void performBatchCopy(Set<String> selectedPaths, final File dest) {
-        if (dest.equals(currentDir)) {
-            GlassToast.makeText(this, R.string.file_browser_move_same_dir, GlassToast.LENGTH_SHORT).show();
-            return;
-        }
-        final List<String> copied = new ArrayList<>();
-        for (String path : selectedPaths) {
-            File src = new File(path);
-            File target = new File(dest, src.getName());
-            if (target.exists()) {
-                target = uniqueName(target);
-            }
-            try {
-                if (src.isFile()) {
-                    copyFile(src, target);
-                    copied.add(target.getAbsolutePath());
+    private void undoOperations(RecycleBin bin, List<FileOperation> completed) {
+        fileOperationInProgress = true;
+        fileOperations.execute(() -> {
+            int failures = 0;
+            for (FileOperation operation : completed) {
+                try {
+                    operation.undo(bin);
+                } catch (IOException | SecurityException conflict) {
+                    failures++;
                 }
-            } catch (IOException ignored) {
             }
-        }
-        exitMultiSelectMode();
-        reloadEntries();
-        if (copied.isEmpty()) {
-            GlassToast.makeText(this, R.string.file_browser_copy_failed, GlassToast.LENGTH_SHORT).show();
-        } else {
-            showUndoSnackbar(getString(R.string.file_browser_snackbar_copied, dest.getName()),
-                    R.string.file_browser_undo, () -> {
-                        for (String p : copied) {
-                            new File(p).delete();
-                        }
-                        reloadEntries();
-                    });
-        }
+            final int skipped = failures;
+            runOnUiThread(() -> {
+                if (isDestroyed() || isFinishing()) return;
+                fileOperationInProgress = false;
+                reloadEntries();
+                String message = skipped == 0 ? getString(R.string.file_browser_snackbar_restored)
+                        : getString(R.string.recycle_undo_skipped, skipped);
+                GlassToast.makeText(this, message, GlassToast.LENGTH_LONG).show();
+            });
+        });
     }
 
     private File uniqueName(File target) {
@@ -1364,15 +1391,6 @@ public final class FileBrowserActivity extends Activity {
             i++;
         } while (candidate.exists());
         return candidate;
-    }
-
-    private void copyFile(File src, File dest) throws IOException {
-        try (FileInputStream in = new FileInputStream(src);
-             FileOutputStream out = new FileOutputStream(dest);
-             FileChannel inCh = in.getChannel();
-             FileChannel outCh = out.getChannel()) {
-            inCh.transferTo(0, inCh.size(), outCh);
-        }
     }
 
     private void handleEntryClick(FileEntry entry) {
@@ -1584,6 +1602,13 @@ public final class FileBrowserActivity extends Activity {
         dialog.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0));
         dialog.setCanceledOnTouchOutside(true);
 
+        holder.actionOpenWith.setVisibility(entry.directory ? View.GONE : View.VISIBLE);
+        holder.actionShare.setVisibility(entry.directory ? View.GONE : View.VISIBLE);
+        if (canModify) {
+            LinearLayout menu = (LinearLayout) sheet;
+            addFileAction(menu, dialog, entry, FileOperation.Kind.MOVE, R.string.file_browser_move);
+            if (!entry.directory) addFileAction(menu, dialog, entry, FileOperation.Kind.COPY, R.string.file_browser_copy);
+        }
         holder.actionOpenWith.setOnClickListener(v -> {
             dialog.dismiss();
             openWithExternalApp(entry.file);
@@ -1606,6 +1631,21 @@ public final class FileBrowserActivity extends Activity {
         });
 
         dialog.show();
+    }
+
+    private void addFileAction(LinearLayout menu, android.app.Dialog dialog, FileEntry entry,
+                               FileOperation.Kind kind, int title) {
+        TextView action = new TextView(this);
+        action.setText(title);
+        action.setTextColor(getColor(R.color.core_accent));
+        action.setTextSize(16);
+        action.setPadding(dp(20), 0, dp(20), 0);
+        action.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        action.setOnClickListener(v -> {
+            dialog.dismiss();
+            preflight(Collections.singleton(entry.file.getAbsolutePath()), kind);
+        });
+        menu.addView(action, 3, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48)));
     }
 
     /** BottomSheet 视图持有者，避免重复 findViewById */
@@ -1651,8 +1691,8 @@ public final class FileBrowserActivity extends Activity {
     }
 
     private void renameEntry(FileEntry entry, String rawName) {
-        if (!canModify(entry.file)) {
-            GlassToast.makeText(this, R.string.file_browser_not_writable, GlassToast.LENGTH_SHORT).show();
+        if (fileOperationInProgress) {
+            GlassToast.makeText(this, R.string.recycle_operation_busy, GlassToast.LENGTH_SHORT).show();
             return;
         }
         String name = rawName == null ? "" : rawName.trim();
@@ -1661,20 +1701,33 @@ public final class FileBrowserActivity extends Activity {
             return;
         }
         File target = new File(entry.file.getParentFile(), name);
-        if (target.exists()) {
-            GlassToast.makeText(this, R.string.file_browser_name_exists, GlassToast.LENGTH_SHORT).show();
-            return;
-        }
-        if (entry.file.renameTo(target)) {
-            reloadEntries();
-        } else {
-            GlassToast.makeText(this, R.string.file_browser_rename_failed, GlassToast.LENGTH_SHORT).show();
-        }
+        fileOperationInProgress = true;
+        fileOperations.execute(() -> {
+            int error = 0;
+            try {
+                if (!canModify(entry.file)) {
+                    error = R.string.file_browser_not_writable;
+                } else if (target.exists()) {
+                    error = R.string.file_browser_name_exists;
+                } else {
+                    FileOperation.rename(new RecycleBin(), entry.file, target);
+                }
+            } catch (IOException | SecurityException failed) {
+                error = R.string.file_browser_rename_failed;
+            }
+            final int message = error;
+            runOnUiThread(() -> {
+                if (isDestroyed() || isFinishing()) return;
+                fileOperationInProgress = false;
+                if (message == 0) reloadEntries();
+                else GlassToast.makeText(this, message, GlassToast.LENGTH_SHORT).show();
+            });
+        });
     }
 
     private void confirmDelete(final FileEntry entry) {
-        if (entry.directory && !isDirectoryEmpty(entry.file)) {
-            GlassToast.makeText(this, R.string.file_browser_delete_not_empty, GlassToast.LENGTH_SHORT).show();
+        if (entry.directory) {
+            preflight(Collections.singleton(entry.file.getAbsolutePath()), FileOperation.Kind.TRASH);
             return;
         }
         new AlertDialog.Builder(this)
@@ -1695,29 +1748,7 @@ public final class FileBrowserActivity extends Activity {
             GlassToast.makeText(this, R.string.file_browser_not_writable, GlassToast.LENGTH_SHORT).show();
             return;
         }
-        // 空目录直接删除；非空目录不允许删除；文件进回收站
-        if (entry.directory) {
-            boolean deleted = deleteEmptyDirectory(entry.file);
-            if (deleted) {
-                reloadEntries();
-            } else {
-                GlassToast.makeText(this, R.string.file_browser_delete_failed, GlassToast.LENGTH_SHORT).show();
-            }
-            return;
-        }
-        RecycleBin bin = new RecycleBin();
-        try {
-            if (bin.moveToTrashSync(entry.file)) {
-                reloadEntries();
-                // 文件管理 V2：Snackbar 撤销机制，5 秒内可恢复
-                showUndoSnackbar(getString(R.string.file_browser_snackbar_deleted),
-                        R.string.file_browser_undo, () -> restoreFromTrash(bin, entry.file.getName()));
-            } else {
-                GlassToast.makeText(this, R.string.file_browser_recycle_bin_move_failed, GlassToast.LENGTH_SHORT).show();
-            }
-        } catch (IOException e) {
-            GlassToast.makeText(this, R.string.file_browser_recycle_bin_move_failed, GlassToast.LENGTH_SHORT).show();
-        }
+        batchDelete(Collections.singleton(entry.file.getAbsolutePath()));
     }
 
     /** 文件管理 V2：显示撤销 Snackbar，5 秒内点击撤销则执行 undoAction */
@@ -1776,7 +1807,6 @@ public final class FileBrowserActivity extends Activity {
             undoSnackbarHandler.removeCallbacks(dismissAction);
             removeUndoSnackbar();
             undoAction.run();
-            GlassToast.makeText(this, R.string.file_browser_snackbar_restored, GlassToast.LENGTH_SHORT).show();
         });
     }
 
@@ -1803,27 +1833,9 @@ public final class FileBrowserActivity extends Activity {
         return getResources().getColor(colorRes);
     }
 
-    /** 文件管理 V2：从回收站恢复指定文件名 */
-    private void restoreFromTrash(RecycleBin bin, String fileName) {
-        try {
-            bin.restoreByNameSync(fileName);
-            reloadEntries();
-        } catch (IOException e) {
-            GlassToast.makeText(this, R.string.file_browser_recycle_bin_move_failed, GlassToast.LENGTH_SHORT).show();
-        }
-    }
-
-    private static boolean deleteEmptyDirectory(File directory) {
-        File[] children = directory.listFiles();
-        if (children != null && children.length > 0) {
-            return false;
-        }
-        return directory.delete();
-    }
-
     private static boolean isDirectoryEmpty(File directory) {
         File[] children = directory.listFiles();
-        return children == null || children.length == 0;
+        return children != null && children.length == 0;
     }
 
     private void navigateUp() {
@@ -1849,7 +1861,8 @@ public final class FileBrowserActivity extends Activity {
     }
 
     private boolean canModify(File file) {
-        if (file == null || !isUnderAllowedRoot(file)) {
+        File trash = new File(PathManager.appRoot(), PathManager.TRASH_DIR_NAME);
+        if (file == null || !isUnderAllowedRoot(file) || isPathAtOrUnder(file, trash)) {
             return false;
         }
         File parent = file.isDirectory() ? file : file.getParentFile();
@@ -1858,7 +1871,7 @@ public final class FileBrowserActivity extends Activity {
 
     private static boolean isAccessible(File file) {
         try {
-            return file.exists() && file.canRead();
+            return file != null && file.exists() && file.canRead();
         } catch (SecurityException ignored) {
             return false;
         }

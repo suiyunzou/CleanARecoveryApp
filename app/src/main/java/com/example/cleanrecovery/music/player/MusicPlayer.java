@@ -10,11 +10,14 @@ import com.example.cleanrecovery.music.data.SongInfo;
 
 import java.io.File;
 import java.io.IOException;
-import java.util.ArrayList;
+import android.content.SharedPreferences;
 import java.util.Collections;
 import java.util.List;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.Future;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /** Singleton music player — manages playback across the app. */
@@ -62,9 +65,10 @@ public class MusicPlayer {
     private final com.google.gson.Gson gson = new com.google.gson.Gson();
     /** 恢复会话后待 seek 的历史进度（prepare 完成后消费一次）。 */
     private int restoreSeekMs;
+    private int lastGoodPosition;
     private float playbackSpeed = 1.0f;
     private int autoSkipFailures;
-    /** 当前 MediaPlayer 是否已 prepare 完成；未就绪时 seek/pause 等调用一律忽略（防 -38）。 */
+    /** 准备完成前不能对 MediaPlayer 直接调用 seek 或 pause。 */
     private volatile boolean prepared;
     /** 错误去重：同一消息 4 秒内只向 UI 派发一次，避免多页面回调重复弹 toast。 */
     private String lastErrorMsg;
@@ -72,11 +76,37 @@ public class MusicPlayer {
     private SleepMode sleepMode = SleepMode.OFF;
     private volatile Runnable sleepFireCallback;
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private final List<Callback> callbacks = new ArrayList<>();
-    private final ExecutorService resolverExecutor = Executors.newSingleThreadExecutor();
+    private final List<Callback> callbacks = new CopyOnWriteArrayList<>();
+    private final ThreadPoolExecutor resolverExecutor = new ThreadPoolExecutor(
+            2, 2, 30, TimeUnit.SECONDS, new ArrayBlockingQueue<>(1), r -> new Thread(r, "music-resolve"));
+    private Future<?> pendingResolution;
+    private String checkpointId;
+    private long checkpointAt;
+    private final MusicAudioFocus focus = new MusicAudioFocus(handler, new MusicAudioFocus.Events() {
+        @Override public void pauseTemporarily() {
+            if (state == State.PLAYING) pauseBackend();
+            else focus.release();
+        }
+        @Override public void resumeAfterInterruption() {
+            if (state == State.PAUSED && prepared && player != null) resume();
+            else focus.release();
+        }
+        @Override public void stopForOutputChange() { pause(); }
+    });
     private final AtomicInteger playRequestId = new AtomicInteger();
 
-    private MusicPlayer() {}
+    private MusicPlayer() { resolverExecutor.allowCoreThreadTimeOut(true); }
+
+    private int invalidatePlaybackRequest() {
+        int id = playRequestId.incrementAndGet();
+        if (pendingResolution != null) {
+            pendingResolution.cancel(true);
+            pendingResolution = null;
+            resolverExecutor.purge();
+        }
+        focus.release();
+        return id;
+    }
 
     // ---- 上次播放会话恢复 ----------------------------------------------
 
@@ -96,6 +126,12 @@ public class MusicPlayer {
             } else return;
             try { mode = Mode.valueOf(ls.mode); } catch (Exception ignored) {}
             restoreSeekMs = Math.max(0, ls.positionMs);
+            lastGoodPosition = restoreSeekMs;
+            checkpointId = ls.checkpointId;
+            SharedPreferences position = ctx.getSharedPreferences("music_playback_position", 0);
+            if (checkpointId != null && checkpointId.equals(position.getString("session", null))) {
+                lastGoodPosition = restoreSeekMs = Math.max(0, position.getInt("ms", restoreSeekMs));
+            }
             state = queue.size() == 0 ? State.IDLE : State.PAUSED;
         } catch (Exception e) {
             Log.w(TAG, "restoreLastSession failed", e);
@@ -106,21 +142,36 @@ public class MusicPlayer {
     private void persistSession(State s) {
         try {
             android.content.Context ctx = com.example.cleanrecovery.music.MusicApp.get().context;
-            int positionMs = 0;
-            if (s == State.PAUSED) {
-                positionMs = (player != null && prepared) ? player.getCurrentPosition() : restoreSeekMs;
+            int positionMs = restoreSeekMs;
+            if ((s == State.PAUSED || s == State.PLAYING) && player != null && prepared) {
+                try { positionMs = player.getCurrentPosition(); } catch (IllegalStateException ignored) {}
             }
             LastSession ls = new LastSession();
             ls.playback = queue.snapshot();
             ls.history = queue.history();
-            ls.positionMs = positionMs;
+            ls.positionMs = Math.max(0, positionMs);
+            ls.checkpointId = java.util.UUID.randomUUID().toString();
             ls.mode = mode == null ? null : mode.name();
             ctx.getSharedPreferences("music_player_prefs",
                     android.content.Context.MODE_PRIVATE)
                     .edit().putString(KEY_LAST_SESSION, gson.toJson(ls)).apply();
+            checkpointId = ls.checkpointId;
+            checkpointAt = android.os.SystemClock.elapsedRealtime();
         } catch (Exception e) {
             Log.w(TAG, "persistSession failed", e);
         }
+    }
+
+    // Keep frequent checkpoints outside the potentially large queue/history XML file.
+    private void checkpoint(int position, boolean immediate) {
+        long now = android.os.SystemClock.elapsedRealtime();
+        lastGoodPosition = Math.max(0, position);
+        if (checkpointId == null || (!immediate && now - checkpointAt < 15_000L)) return;
+        com.example.cleanrecovery.music.MusicApp app = com.example.cleanrecovery.music.MusicApp.get();
+        if (app == null) return;
+        app.context.getSharedPreferences("music_playback_position", 0).edit()
+                .putString("session", checkpointId).putInt("ms", Math.max(0, position)).apply();
+        checkpointAt = now;
     }
 
     /** 会话快照（Gson 持久化载体）。 */
@@ -130,6 +181,7 @@ public class MusicPlayer {
         List<SongInfo> queue;
         int index;
         int positionMs;
+        String checkpointId;
         String source;
         String sourceName;
         String tag;
@@ -223,55 +275,93 @@ public class MusicPlayer {
 
     /** 分钟倒计时；minutes<=0 取消。进程级：不随播放器页面销毁而取消。 */
     public void setSleepTimerMinutes(int minutes) {
-        handler.removeCallbacks(sleepFireRunnable);
-        if (minutes <= 0) {
-            sleepMode = SleepMode.OFF;
-            return;
-        }
+        setSleepMode(SleepMode.OFF);
+        if (minutes <= 0) return;
         sleepMode = SleepMode.MINUTES;
         handler.postDelayed(sleepFireRunnable, minutes * 60_000L);
     }
 
     private final Runnable sleepFireRunnable = new Runnable() {
         @Override public void run() {
-            sleepMode = SleepMode.OFF;
-            pause();
-            if (sleepFireCallback != null) sleepFireCallback.run();
+            if (sleepMode == SleepMode.MINUTES) finishSleepTimer();
         }
     };
 
-    public void setSleepMode(SleepMode m) { sleepMode = m == null ? SleepMode.OFF : m; }
+    public void setSleepMode(SleepMode m) {
+        handler.removeCallbacks(sleepFireRunnable);
+        sleepMode = m == null || m == SleepMode.MINUTES ? SleepMode.OFF : m;
+    }
+
+    private void finishSleepTimer() {
+        setSleepMode(SleepMode.OFF);
+        pause();
+        if (sleepFireCallback != null) sleepFireCallback.run();
+    }
 
     /** 未就绪（未 prepare 完成）时忽略 seek：对 Preparing 中的播放器 seek 会报 (-38) 错误。 */
     public void seekTo(int positionMs) {
         if (player == null || !prepared) return;
         try {
-            player.seekTo(Math.max(0, positionMs));
+            int requested = Math.max(0, positionMs);
+            int duration = player.getDuration();
+            if (duration > 0) requested = Math.min(requested, duration);
+            player.seekTo(requested);
+            checkpoint(requested, true);
         } catch (Exception ignored) {
         }
     }
 
     public void pause() {
-        if (player == null || !prepared) return;
+        // Explicit pauses (including notification close and unplug) revoke auto-resume.
+        focus.release();
+        pauseBackend();
+    }
+
+    private void pauseBackend() {
+        if (state == State.LOADING) {
+            // A close/pause wins over URL resolution, prepareAsync and delayed auto-skip.
+            // Keep the queue and seek position. Only an explicit play may retry this song.
+            invalidatePlaybackRequest();
+            releasePlayer();
+            setState(State.PAUSED);
+            return;
+        }
+        if (state != State.PLAYING) return;
+        handler.removeCallbacks(progressRunnable);
+        int cur = 0, dur = 0;
+        boolean paused = false;
         try {
-            if (player.isPlaying()) {
+            if (player != null && prepared && player.isPlaying()) {
                 player.pause();
-                // 停止轮询并推送一次精确位置，确保进度条/歌词停在当前点而非上一帧
-                handler.removeCallbacks(progressRunnable);
-                int cur = player.getCurrentPosition();
-                int dur = player.getDuration();
-                for (Callback cb : callbacks) cb.onProgressChanged(cur, dur);
-                setState(State.PAUSED);
+                cur = player.getCurrentPosition();
+                dur = player.getDuration();
+                paused = true;
             }
-        } catch (Exception ignored) {
+        } catch (IllegalStateException ignored) {
+            // The native player may already have failed before its callback reaches the main looper.
+        }
+        if (!paused) {
+            // EOF or failure already queued. Never let it start the next track after a close.
+            invalidatePlaybackRequest();
+            releasePlayer();
+        }
+        setState(State.PAUSED);
+        if (paused && state == State.PAUSED) {
+            for (Callback cb : callbacks) cb.onProgressChanged(cur, dur);
         }
     }
 
     public void resume() {
+        if ((state == State.PAUSED || state == State.ERROR) && player == null && currentSong() != null) {
+            retryCurrent();
+            return;
+        }
         if (player == null || !prepared) return;
         try {
             if (!player.isPlaying()) {
+                if (!obtainFocus()) return;
                 player.start();
+                applyPlaybackSpeed();
                 setState(State.PLAYING);
                 ensureNotificationServiceRunning();
                 // 立即同步一次并重启轮询：progressRunnable 在暂停时已自行停止，
@@ -282,8 +372,19 @@ public class MusicPlayer {
                 handler.removeCallbacks(progressRunnable);
                 handler.post(progressRunnable);
             }
-        } catch (Exception ignored) {
+        } catch (IllegalStateException failed) {
+            focus.release();
+            releasePlayer();
+            setState(State.ERROR);
         }
+    }
+
+    private boolean obtainFocus() {
+        android.content.Context ctx = com.example.cleanrecovery.music.MusicApp.get().context;
+        if (focus.acquire(ctx)) return true;
+        setState(State.PAUSED);
+        notifyPlaybackError(ctx.getString(com.example.cleanrecovery.R.string.core_music_focus_busy));
+        return false;
     }
 
     /**
@@ -293,11 +394,10 @@ public class MusicPlayer {
     private void ensureNotificationServiceRunning() {
         try {
             android.content.Context ctx = com.example.cleanrecovery.music.MusicApp.get().context;
-            android.content.Intent serviceIntent = new android.content.Intent(ctx, MusicService.class);
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                ctx.startForegroundService(serviceIntent);
+                ctx.startForegroundService(MusicService.foregroundIntent(ctx));
             } else {
-                ctx.startService(serviceIntent);
+                ctx.startService(new android.content.Intent(ctx, MusicService.class));
             }
         } catch (Exception denied) {
             // 后台自启限制时放弃,前台播放路径稍后仍会补启
@@ -419,19 +519,17 @@ public class MusicPlayer {
     }
 
     public void setPlaybackSpeed(float speed) {
-        playbackSpeed = speed <= 0 ? 1.0f : speed;
-        applyPlaybackSpeed();
+        playbackSpeed = !Float.isFinite(speed) || speed <= 0 ? 1.0f : speed;
+        // setPlaybackParams can start a paused MediaPlayer, so defer it until play.
+        if (state == State.PLAYING && prepared) applyPlaybackSpeed();
         for (Callback cb : callbacks) cb.onStateChanged(state);
     }
 
     public void release() {
-        playRequestId.incrementAndGet();
-        handler.removeCallbacks(progressRunnable);
-        if (player != null) {
-            player.release();
-            player = null;
-        }
-        prepared = false;
+        if (queue.size() > 0 && player != null && prepared) persistSession(state);
+        invalidatePlaybackRequest();
+        setSleepMode(SleepMode.OFF);
+        releasePlayer();
         setState(State.IDLE);
     }
 
@@ -442,21 +540,23 @@ public class MusicPlayer {
     }
 
     private void playSong(SongInfo song) {
+        int requestId = invalidatePlaybackRequest();
+        lastGoodPosition = restoreSeekMs;
         releasePlayer();
         if (song == null) return;
 
-        int requestId = playRequestId.incrementAndGet();
         setState(State.LOADING);
+        if (playRequestId.get() != requestId) return;
         for (Callback cb : callbacks) cb.onSongChanged(song);
-        Log.d(TAG, "playCurrent: song=" + song.title + " hash=" + song.hash + " vipRequired=" + song.vipRequired);
+        if (playRequestId.get() != requestId) return;
 
         String localPath = song.localPath;
         if (localPath != null && !localPath.isEmpty() && new File(localPath).isFile()) {
-            prepareResolvedUrl(song, localPath);
+            prepareResolvedUrl(song, localPath, requestId);
             return;
         }
 
-        resolverExecutor.execute(() -> {
+        pendingResolution = resolverExecutor.submit(() -> {
             String url = null;
             String error = null;
             // 解析失败自动重试：网络抖动/CDN 闪断时"之前能听的歌"会偶发失败。
@@ -470,13 +570,14 @@ public class MusicPlayer {
                         return;
                     }
                 }
+                if (playRequestId.get() != requestId) return;
                 try {
                     url = urlResolver != null ? urlResolver.resolve(song) : null;
                     if (url != null && !url.isEmpty()) error = null;
-                    Log.d(TAG, "resolve url=" + (url != null ? url.substring(0, Math.min(80, url.length())) : "null"));
+                    Log.d(TAG, "Playback URL resolved=" + (url != null && !url.isEmpty()));
                 } catch (Exception e) {
                     error = e.getMessage();
-                    Log.w(TAG, "resolve failed", e);
+                    Log.w(TAG, "Resolution failed");
                 }
             }
             String resolvedUrl = url;
@@ -489,7 +590,7 @@ public class MusicPlayer {
                     String message = resolvedError != null && !resolvedError.isEmpty()
                             ? resolvedError
                             : "No playable URL for: " + song.title;
-                    Log.w(TAG, "playCurrent: no url, error=" + message);
+                    Log.w(TAG, "No playable source");
                     boolean willSkip = maybeAutoSkipAfterFailure();
                     if (!willSkip) {
                         setState(State.ERROR);
@@ -497,27 +598,16 @@ public class MusicPlayer {
                     }
                     return;
                 }
-                prepareResolvedUrl(song, resolvedUrl);
+                prepareResolvedUrl(song, resolvedUrl, requestId);
             });
         });
     }
 
-    private void prepareResolvedUrl(SongInfo song, String url) {
+    private void prepareResolvedUrl(SongInfo song, String url, int requestId) {
+        if (playRequestId.get() != requestId || state != State.LOADING) return;
         try {
-            // Start Foreground Service
             android.content.Context ctx = com.example.cleanrecovery.music.MusicApp.get().context;
-            android.content.Intent serviceIntent = new android.content.Intent(ctx, MusicService.class);
-            try {
-                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                    ctx.startForegroundService(serviceIntent);
-                } else {
-                    ctx.startService(serviceIntent);
-                }
-            } catch (Exception denied) {
-                // 装包覆盖/后台自启恢复播放时，系统禁止后台进程启动前台服务：
-                // 跳过通知栏服务继续本地播放，待前台播放时再补启，避免崩溃循环
-                Log.w(TAG, "startForegroundService denied in background", denied);
-            }
+            ensureNotificationServiceRunning();
 
             player = new MediaPlayer();
             // 前台服务提高进程优先级，但不会阻止熄屏后的 CPU 深度休眠。
@@ -528,50 +618,51 @@ public class MusicPlayer {
                     .build());
             player.setDataSource(url);
             player.setOnPreparedListener(mp -> {
+                if (player != mp || playRequestId.get() != requestId || state != State.LOADING) return;
                 prepared = true;
-                applyPlaybackSpeed();
-                if (restoreSeekMs > 0) {
-                    try { mp.seekTo(restoreSeekMs); } catch (Exception ignored) {}
+                int previous = restoreSeekMs;
+                if (previous > 0) {
+                    try { mp.seekTo(previous); } catch (IllegalStateException ignored) {}
                     restoreSeekMs = 0;
                 }
-                mp.start();
+                if (!obtainFocus()) return;
+                try {
+                    mp.start();
+                    applyPlaybackSpeed();
+                } catch (IllegalStateException failed) {
+                    setState(State.ERROR);
+                    notifyPlaybackError(ctx.getString(com.example.cleanrecovery.R.string.core_music_start_failed));
+                    return;
+                }
                 autoSkipFailures = 0;
                 setState(State.PLAYING);
+                if (player != mp || state != State.PLAYING || playRequestId.get() != requestId) return;
+                if (previous > 0) checkpoint(previous, true);
+                int duration = mp.getDuration();
                 for (Callback cb : callbacks) {
                     cb.onSongChanged(song);
-                    cb.onProgressChanged(0, mp.getDuration());
+                    cb.onProgressChanged(previous, duration);
                 }
                 handler.post(progressRunnable);
             });
             player.setOnCompletionListener(mp -> {
-                // 定时关闭：播完当前歌曲停止（酷狗机制）
-                if (sleepMode == SleepMode.END_OF_SONG) {
-                    sleepMode = SleepMode.OFF;
-                    pause();
-                    if (sleepFireCallback != null) sleepFireCallback.run();
+                if (player != mp || playRequestId.get() != requestId || state != State.PLAYING) return;
+                if (sleepMode == SleepMode.END_OF_SONG ||
+                        (sleepMode == SleepMode.END_OF_QUEUE && queue.atEndOfPass(mode == Mode.SHUFFLE))) {
+                    finishSleepTimer();
                     return;
                 }
-                if (mode == Mode.REPEAT_ONE) {
-                    playCurrent();
-                    return;
-                }
-                // 定时关闭：播完整个列表后停止（顺序走到队尾）
-                if (sleepMode == SleepMode.END_OF_QUEUE
-                        && mode != Mode.SHUFFLE
-                        && queue.index() >= queue.size() - 1) {
-                    sleepMode = SleepMode.OFF;
-                    pause();
-                    if (sleepFireCallback != null) sleepFireCallback.run();
-                    return;
-                }
-                next();
+                // Queue sleep temporarily traverses a single pass even in repeat-one mode.
+                if (mode == Mode.REPEAT_ONE && sleepMode != SleepMode.END_OF_QUEUE) playCurrent();
+                else next();
             });
             player.setOnErrorListener((mp, what, extra) -> {
+                if (player != mp || playRequestId.get() != requestId || state == State.PAUSED) return true;
                 Log.w(TAG, "MediaPlayer error what=" + what + " extra=" + extra);
                 // -38 = 非法状态（多为加载完成前被 seek/控制），此时媒体本身无恙，
                 // 仅记日志不弹失败；真失败时按跳过策略处理，跳不动才提示。
-                if (what == -38) {
-                    return true;
+                if (what == -38 && prepared && state == State.PLAYING) {
+                    try { if (mp.isPlaying()) return true; } catch (IllegalStateException ignored) {}
                 }
                 boolean willSkip = maybeAutoSkipAfterFailure();
                 if (!willSkip) {
@@ -581,7 +672,8 @@ public class MusicPlayer {
                 return true;
             });
             player.prepareAsync();
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException e) {
+            releasePlayer();
             boolean willSkip = maybeAutoSkipAfterFailure();
             if (!willSkip) {
                 setState(State.ERROR);
@@ -604,9 +696,14 @@ public class MusicPlayer {
      * @return true 表示已安排跳过（错误不应再上报 UI）；false 表示队列已尽，需要上报。
      */
     private boolean maybeAutoSkipAfterFailure() {
-        if (queue.size() <= 1 || autoSkipFailures >= queue.size()) return false;
+        if (queue.size() <= 1 || autoSkipFailures >= queue.size() - 1
+                || sleepMode == SleepMode.END_OF_SONG
+                || (sleepMode == SleepMode.END_OF_QUEUE && queue.atEndOfPass(mode == Mode.SHUFFLE))) return false;
         autoSkipFailures++;
+        focus.release();
+        releasePlayer();
         int request = playRequestId.get();
+        if (state != State.LOADING) setState(State.LOADING);
         handler.postDelayed(() -> {
             if (playRequestId.get() != request) return;
             queue.next(mode == Mode.SHUFFLE, false);
@@ -626,8 +723,9 @@ public class MusicPlayer {
     }
 
     private void applyPlaybackSpeed() {
-        if (player == null || android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.M) return;
+        if (player == null || !prepared) return;
         try {
+            if (!player.isPlaying()) return;
             player.setPlaybackParams(player.getPlaybackParams().setSpeed(playbackSpeed));
         } catch (Exception ignored) {
         }
@@ -639,6 +737,7 @@ public class MusicPlayer {
                 if (player != null && player.isPlaying()) {
                     int cur = player.getCurrentPosition();
                     int dur = player.getDuration();
+                    checkpoint(cur, false);
                     for (Callback cb : callbacks) cb.onProgressChanged(cur, dur);
                     handler.postDelayed(this, 250);
                 }
@@ -650,7 +749,12 @@ public class MusicPlayer {
 
     private void setState(State s) {
         state = s;
-        if (s != State.IDLE) persistSession(s);
+        if (s == State.ERROR) {
+            restoreSeekMs = lastGoodPosition;
+            focus.release();
+            releasePlayer();
+        }
+        if (s != State.IDLE && (s != State.ERROR || currentSong() != null)) persistSession(s);
         for (Callback cb : callbacks) cb.onStateChanged(s);
     }
 

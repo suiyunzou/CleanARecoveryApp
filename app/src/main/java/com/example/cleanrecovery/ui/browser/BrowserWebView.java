@@ -91,6 +91,10 @@ public final class BrowserWebView extends WebView {
 
     public void allowNativeForwardHistory() { forwardHistoryBudget = Integer.MAX_VALUE; }
 
+    public int forwardHistoryBudget() { return forwardHistoryBudget; }
+
+    public void restoreForwardHistoryBudget(int budget) { forwardHistoryBudget = budget; }
+
     @Override public boolean canGoForward() {
         return forwardHistoryBudget > 0 && super.canGoForward();
     }
@@ -144,21 +148,20 @@ public final class BrowserWebView extends WebView {
 
     public void applyUserScripts() {
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return;
-        StringBuilder signature = new StringBuilder();
+        String revision = prefs.scriptRevision();
+        if (revision.equals(installedUserScripts)) return;
         List<String> scripts = new ArrayList<>();
-        signature.append(prefs.scriptsEnabled());
         if (prefs.scriptsEnabled()) for (String name : prefs.scriptNames()) {
-            String code = prefs.scriptExecutionCode(name);
             if (!prefs.isScriptEnabled(name)) continue;
-            signature.append(name).append('\u0000').append(code).append('\u0000').append(prefs.scriptMatch(name));
-            scripts.add(BrowserUserScripts.documentScript(code, prefs.scriptMatch(name), scriptValues.script(name) + scriptMenus.script(name)));
+            String code = prefs.scriptExecutionCode(name);
+            scripts.add(BrowserUserScripts.documentScript(code, prefs.scriptMatch(name),
+                    scriptValues.script(name) + scriptMenus.script(name)));
         }
-        if (signature.toString().equals(installedUserScripts)) return;
         for (ScriptHandler handler : userScriptHandlers) handler.remove();
         userScriptHandlers.clear();
         for (String script : scripts) userScriptHandlers.add(WebViewCompat.addDocumentStartJavaScript(
                 this, script, Collections.singleton("*")));
-        installedUserScripts = signature.toString();
+        installedUserScripts = revision;
     }
 
 }

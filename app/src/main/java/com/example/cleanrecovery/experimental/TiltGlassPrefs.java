@@ -3,7 +3,7 @@ package com.example.cleanrecovery.experimental;
 import android.content.Context;
 import android.content.SharedPreferences;
 
-/** Separate opt-out and calibration for the global experimental material. */
+/** Separate opt-in and calibration for the global experimental material. */
 public final class TiltGlassPrefs {
     public static final int HORIZONTAL=0, READING=1, CUSTOM=2;
     public static final String NAME = "experimental_tilt_glass";
@@ -12,7 +12,7 @@ public final class TiltGlassPrefs {
     public TiltGlassPrefs(Context context) {
         preferences = context.getApplicationContext().getSharedPreferences(NAME, 0);
     }
-    public boolean enabled() { return preferences.getBoolean("enabled", true); }
+    public boolean enabled() { return preferences.getBoolean("enabled", false); }
     public void setEnabled(boolean enabled) { preferences.edit().putBoolean("enabled", enabled).apply(); }
     public int strength() { return Math.max(10, Math.min(100, preferences.getInt("strength", 55))); }
     public void setStrength(int strength) { preferences.edit().putInt("strength", Math.max(10, Math.min(100, strength))).apply(); }

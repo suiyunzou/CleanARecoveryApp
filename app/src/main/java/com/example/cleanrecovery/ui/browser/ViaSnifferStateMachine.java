@@ -1,13 +1,17 @@
 package com.example.cleanrecovery.ui.browser;
 
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 /**
  * Pure-Java state machine for VIA-compatible resource sniffing.
@@ -88,10 +92,28 @@ public final class ViaSnifferStateMachine {
         }
     }
 
+    static final int RESOURCE_WINDOW = 64;
+    private static final int VIDEO_WINDOW = 12;
+    private static final Pattern VIDEO_EXTENSION = Pattern.compile("m3u8|mpd|mp4|m4v|mov|webm|mkv|avi|flv|3gp|ogv");
+    private static final Pattern DNS_NAME = Pattern.compile("[a-z0-9.-]+\\.[a-z]{2,63}");
+    private static final Pattern LOCAL_NAME = Pattern.compile(
+            "(?:^|\\.)(?:localhost|localdomain|local|lan|home|internal|intranet|corp|arpa|onion|invalid)$");
+    private static final Pattern UNSAFE_MEDIA = Pattern.compile(
+            "(?:^|[./_?&;=+#-])(?:ads?\\d*|advert(?:ising|isement)?s?|adserver|adservice|adbreak|videoads?"
+                    + "|doubleclick|googlesyndication|googleads|googleadservices|adnxs|adroll|imasdk|(?:pre|mid|post)[_-]?roll|vast|vpaid|ima"
+                    + "|drm|encrypted|protected|widevine|fairplay|playready|license|cenc|sample-aes|aes-?128"
+                    + "|premium|paywall|paid|vip|private|login|signin|auth(?:orization)?|oauth|auth[_-]?key"
+                    + "|cookie|session(?:[_-]?id)?|jsessionid|jwt|(?:access[_-]?|refresh[_-]?|id[_-]?|auth[_-]?)?token"
+                    + "|api[_-]?key|password|passwd|username|bearer|credential|(?:user|pass|sid)(?==))(?:$|[./_?&;=+#-])");
+    private static final Pattern PIECE = Pattern.compile(
+            "(?:^|[./_?&;=+#-])(?:init(?:ialization)?|segments?|seg|chunks?|frag(?:ments?)?|part|slice|byterange|range)"
+                    + "(?:[0-9]+)?(?:$|[./_?&;=+#-])");
+
     private static final class PageState {
         boolean committed;
         final List<Candidate> candidates = new ArrayList<>();
-        boolean hasMediaLikeCandidate;
+        final LinkedHashMap<String, Candidate> videos = new LinkedHashMap<>();
+        int mediaCount;
         final boolean unsupportedSite;
 
         PageState(boolean unsupported) {
@@ -103,7 +125,7 @@ public final class ViaSnifferStateMachine {
         }
 
         boolean shouldShowButton() {
-            return hasCurrentRequests() && !unsupportedSite && hasMediaLikeCandidate;
+            return hasCurrentRequests() && !unsupportedSite && mediaCount > 0;
         }
     }
 
@@ -188,16 +210,83 @@ public final class ViaSnifferStateMachine {
             return result(false, state);
         }
 
-        page.candidates.add(new Candidate(
-                url,
-                extension,
-                System.currentTimeMillis(),
-                blockedResponse,
-                mediaLike));
+        mediaLike &= url.startsWith("https://") || url.startsWith("http://");
+        if (page.candidates.size() == RESOURCE_WINDOW && page.candidates.remove(0).mediaLike()) page.mediaCount--;
+        Candidate candidate = new Candidate(url, extension, System.currentTimeMillis(), blockedResponse, mediaLike);
+        page.candidates.add(candidate);
+        // A Range request alone identifies neither a complete video nor a playlist.
+        if (!page.unsupportedSite && VIDEO_EXTENSION.matcher(extension).matches() && publicVideoUrl(url, false)) {
+            int fragment = url.indexOf('#');
+            String key = fragment < 0 ? url : url.substring(0, fragment);
+            page.videos.remove(key);
+            if (!blockedResponse && !hasSessionHeaders(requestHeaders)) {
+                if (page.videos.size() >= VIDEO_WINDOW) page.videos.remove(page.videos.keySet().iterator().next());
+                page.videos.put(key, candidate);
+            }
+        }
         if (mediaLike) {
-            page.hasMediaLikeCandidate = true;
+            page.mediaCount++;
         }
         return result(true, state);
+    }
+
+    private static boolean hasSessionHeaders(Map<String, String> headers) {
+        if (headers == null) return false;
+        for (String key : headers.keySet()) {
+            if ("Authorization".equalsIgnoreCase(key) || "Proxy-Authorization".equalsIgnoreCase(key)
+                    || "Cookie".equalsIgnoreCase(key) || "X-Api-Key".equalsIgnoreCase(key)) return true;
+        }
+        return false;
+    }
+
+    public static boolean publicPageUrl(String url) {
+        return eligible(url, true, false);
+    }
+
+    /** URL eligibility only. The caller must still verify the current document and media protection. */
+    public static boolean publicVideoUrl(String url, boolean fromVideoElement) {
+        return eligible(url, false, fromVideoElement);
+    }
+
+    private static boolean eligible(String url, boolean page, boolean fromVideoElement) {
+        if (url == null || url.length() > 8192) return false;
+        try {
+            URI uri = new URI(url);
+            if (!("https".equalsIgnoreCase(uri.getScheme()) || "http".equalsIgnoreCase(uri.getScheme()))
+                    || uri.getHost() == null || uri.getRawUserInfo() != null || uri.getPort() == 0
+                    || uri.getPort() > 65535) return false;
+            String host = uri.getHost().toLowerCase(Locale.ROOT);
+            if (!DNS_NAME.matcher(host).matches() || LOCAL_NAME.matcher(host).find()) return false;
+            String path = uri.getPath();
+            if (path == null || path.indexOf('\\') >= 0) return false;
+            String value = (host + path + "?" + (uri.getQuery() == null ? "" : uri.getQuery())
+                    + "#" + (uri.getFragment() == null ? "" : uri.getFragment())).toLowerCase(Locale.ROOT);
+            if (UNSAFE_MEDIA.matcher(value).find()) return false;
+            if (page) return true;
+            String name = path.substring(path.lastIndexOf('/') + 1);
+            int dot = name.lastIndexOf('.');
+            String extension = name.substring(dot + 1).toLowerCase(Locale.ROOT);
+            if (dot > 0 && ("mpd".equals(extension) || "m3u8".equals(extension))) return true;
+            if (PIECE.matcher(value).find()) return false;
+            if (dot < 0) return fromVideoElement;
+            return dot > 0 && VIDEO_EXTENSION.matcher(extension).matches();
+        } catch (URISyntaxException malformed) {
+            return false;
+        }
+    }
+
+    /** Most recent distinct video requests in encounter order, independent of the VIA log. */
+    public synchronized List<Candidate> videoCandidates(int tabId) {
+        TabState state = tabs.get(tabId);
+        PageState page = state == null ? null : state.activePage();
+        if (page == null || !page.committed || page.videos.isEmpty()) return Collections.emptyList();
+        return Collections.unmodifiableList(new ArrayList<>(page.videos.values()));
+    }
+
+    public synchronized void clearVideoCandidates(int tabId) {
+        TabState state = tabs.get(tabId);
+        PageState page = state == null ? null : state.activePage();
+        if (page != null) page.videos.clear();
     }
 
     /** Returns a defensive snapshot of all current requests for a tab. */
@@ -238,7 +327,8 @@ public final class ViaSnifferStateMachine {
         PageState page = state == null ? null : state.activePage();
         if (page == null) return;
         page.candidates.clear();
-        page.hasMediaLikeCandidate = false;
+        page.videos.clear();
+        page.mediaCount = 0;
     }
 
     public static String extractExtension(String url) {

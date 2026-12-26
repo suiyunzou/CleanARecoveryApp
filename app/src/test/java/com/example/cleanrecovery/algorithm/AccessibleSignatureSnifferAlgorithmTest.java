@@ -17,11 +17,24 @@ import static org.junit.Assert.assertTrue;
 
 public final class AccessibleSignatureSnifferAlgorithmTest {
     @Test
-    public void extensionlessJpegEmitsImageCandidate() throws IOException {
-        File root = createTempDir("sig-sniff");
-        File orphan = new File(root, "orphan");
-        writeBytes(orphan, (byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xE0);
+    public void ordinaryExtensionlessFilesAreNotRecoverySources() throws IOException {
+        File root = createTempDir("ordinary");
+        java.nio.file.Files.write(new File(root, "photo").toPath(),
+                com.example.cleanrecovery.experiment.jpeg.JpegFixture.image(0x3366ff));
+        writeBytes(new File(root, "note"), '%', 'P', 'D', 'F', '-', '1', '.', '4');
+        writeBytes(new File(root, "prefix"), 255, 216, 255, 224);
+        assertTrue(runScan(root, RecoveryType.IMAGE).isEmpty());
+        assertTrue(runScan(root, RecoveryType.DOCUMENT).isEmpty());
+    }
 
+    @Test
+    public void extensionlessTrashJpegNeedsMoreThanItsHeader() throws IOException {
+        File root = createTempDir("sig-sniff");
+        File trash = new File(root, ".Trash-1000/files");
+        assertTrue(trash.mkdirs());
+        writeBytes(new File(trash, "bad"), 255, 216, 255, 224);
+        java.nio.file.Files.write(new File(trash, "photo").toPath(),
+                com.example.cleanrecovery.experiment.jpeg.JpegFixture.image(0x3366ff));
         List<RecoveryCandidate> candidates = runScan(root, RecoveryType.IMAGE);
 
         assertEquals(1, candidates.size());
@@ -31,7 +44,9 @@ public final class AccessibleSignatureSnifferAlgorithmTest {
     @Test
     public void pdfRejectedForImageScanAcceptedForDocumentScan() throws IOException {
         File root = createTempDir("sig-sniff-doc");
-        File orphan = new File(root, "note");
+        File trash = new File(root, ".Trash/files");
+        assertTrue(trash.mkdirs());
+        File orphan = new File(trash, "note");
         writeBytes(orphan, '%', 'P', 'D', 'F', '-', '1', '.', '4');
 
         assertTrue(runScan(root, RecoveryType.IMAGE).isEmpty());

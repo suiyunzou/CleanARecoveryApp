@@ -3,13 +3,13 @@ package com.example.cleanrecovery.recovery;
 import com.example.cleanrecovery.scan.ScanDiagnostics;
 import com.example.cleanrecovery.scan.ScanLimits;
 import com.example.cleanrecovery.scan.ScanProgressTracker;
-import com.example.cleanrecovery.storage.StorageAccessController;
 import com.example.cleanrecovery.util.ProgressThrottler;
 
 import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
 
+import com.example.cleanrecovery.algorithm.AccessibleSignatureSnifferAlgorithm;
 import com.example.cleanrecovery.algorithm.AlgorithmContext;
 import com.example.cleanrecovery.algorithm.AlgorithmEvent;
 import com.example.cleanrecovery.algorithm.AlgorithmRunner;
@@ -23,10 +23,10 @@ import com.example.cleanrecovery.experiment.RecoveryCandidate;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.ToIntFunction;
 
 public final class RecoveryCoordinator {
     public interface ScanCallback {
@@ -40,6 +40,9 @@ public final class RecoveryCoordinator {
         void onAlgorithmEvent(AlgorithmEvent event);
         void onAlgorithmProgress(String algorithmId, int processed, int found);
         void onItemsBatch(List<RecoveryItem> items);
+        default void onScanInterrupted(boolean cancelled) { }
+        default void onResultLimitReached() { }
+        default void onCopyCommitted(RecoveryItem item, File output) { }
         void onScanComplete(int scannedCount, int foundCount);
         void onRecoverProgress(int successCount, int failedCount);
         void onRecoverComplete(int successCount, int failedCount, File lastOutput);
@@ -52,18 +55,71 @@ public final class RecoveryCoordinator {
     private final AtomicBoolean cancelled = new AtomicBoolean(false);
     private final ProgressThrottler progressThrottler = new ProgressThrottler(ScanLimits.PROGRESS_MIN_INTERVAL_MS);
     private final AlgorithmRunner algorithmRunner;
+    private final ToIntFunction<RecoveryScanner.PrepareCallback> countEntries;
 
-    RecoveryCoordinator(Context context, ScanCallback callback, AlgorithmRunner algorithmRunner) {
+    RecoveryCoordinator(Context context, ScanCallback callback, AlgorithmRunner algorithmRunner,
+                        ToIntFunction<RecoveryScanner.PrepareCallback> countEntries) {
         this.context = context.getApplicationContext();
         this.callback = callback;
         this.algorithmRunner = algorithmRunner;
+        this.countEntries = countEntries;
+    }
+
+    RecoveryCoordinator(Context context, ScanCallback callback, AlgorithmRunner algorithmRunner) {
+        this(context, callback, algorithmRunner, progress -> 0);
     }
 
     public RecoveryCoordinator(Context context, ScanCallback callback) {
         this(context, callback, new AlgorithmRunner());
     }
 
+    private final AtomicBoolean running = new AtomicBoolean();
+    private volatile boolean closed;
+    private volatile long generation;
+
+    private boolean beginWork() {
+        if (closed || !running.compareAndSet(false, true)) return false;
+        generation++;
+        cancelled.set(false);
+        progressThrottler.reset();
+        callback.onWorkingChanged(true);
+        return true;
+    }
+
+    private void runWorker(Runnable task) {
+        executor.execute(() -> {
+            try {
+                task.run();
+            } catch (RuntimeException failed) {
+                complete(() -> callback.onScanInterrupted(false));
+            }
+        });
+    }
+
+    private void deliver(Runnable action) {
+        final long id = generation;
+        if (closed || cancelled.get()) return;
+        mainHandler.post(() -> {
+            if (id == generation && !closed && running.get() && !cancelled.get()) action.run();
+        });
+    }
+
+    // Release the slot only after all earlier batches. Cancellation never commits history.
+    private void complete(Runnable action) {
+        final long id = generation;
+        mainHandler.post(() -> {
+            if (closed || id != generation || !running.compareAndSet(true, false)) return;
+            boolean stopped = cancelled.get();
+            callback.onWorkingChanged(false);
+            if (stopped) callback.onScanInterrupted(true);
+            else action.run();
+        });
+    }
+
     public void shutdown() {
+        closed = true;
+        generation++;
+        mainHandler.removeCallbacksAndMessages(null);
         cancelled.set(true);
         executor.shutdownNow();
     }
@@ -80,13 +136,13 @@ public final class RecoveryCoordinator {
         startScanInternal(new RecoveryType[] {type}, false, ScanMode.EXPERIMENTAL_ALL);
     }
 
-    /** Deep / algorithmic recovery across all scannable types (root offline algos included). */
+    /** All file types share one pass per source. No implicit root access. */
     public void startExperimentalScanAll() {
-        startScanInternal(RecoveryType.scannableValues(), true, ScanMode.EXPERIMENTAL_ALL);
+        startScanInternal(new RecoveryType[] {null}, true, ScanMode.EXPERIMENTAL_ALL);
     }
 
     public void startScanAll() {
-        startScanInternal(RecoveryType.scannableValues(), true, ScanMode.DEFAULT);
+        startScanInternal(new RecoveryType[] {null}, true, ScanMode.DEFAULT);
     }
 
     private void startScanInternal(
@@ -94,12 +150,10 @@ public final class RecoveryCoordinator {
             final boolean scanAll,
             final ScanMode scanMode
     ) {
-        cancelled.set(false);
-        progressThrottler.reset();
-        callback.onWorkingChanged(true);
+        if (!beginWork()) return;
         ScanDiagnostics.scanStart(scanAll, types.length);
 
-        executor.execute(new Runnable() {
+        runWorker(new Runnable() {
             @Override
             public void run() {
                 final long scanStartedAt = System.currentTimeMillis();
@@ -107,8 +161,7 @@ public final class RecoveryCoordinator {
                 final ArrayList<RecoveryItem> pendingBatch = new ArrayList<>();
                 final ScanSession session = new ScanSession();
 
-                RecoveryScanner scanner = new RecoveryScanner();
-                final int totalEntries = scanner.countEntries(new RecoveryScanner.PrepareCallback() {
+                final int totalEntries = countEntries.applyAsInt(new RecoveryScanner.PrepareCallback() {
                     @Override
                     public boolean isCancelled() {
                         return cancelled.get();
@@ -125,11 +178,8 @@ public final class RecoveryCoordinator {
                     }
                 });
                 ScanDiagnostics.prepareComplete(totalEntries);
-                if (totalEntries <= 0 && !StorageAccessController.hasStorageAccess(context)) {
-                    ScanDiagnostics.permissionDenied("prepare totalEntries=0");
-                }
                 if (cancelled.get()) {
-                    postWorkingChanged(false);
+                    complete(() -> { });
                     return;
                 }
                 awaitPrepareComplete(totalEntries);
@@ -147,14 +197,7 @@ public final class RecoveryCoordinator {
                 }
 
                 flushBatch(pendingBatch);
-                // 回收站保底：扫描结束时把系统回收站内容快照进私有保险库，
-                // 用户清空回收站后仍可字节级还原（FBE 设备上唯一的诚实恢复通路）。
-                try {
-                    int vaulted = TrashVault.guardPass(context);
-                    ScanDiagnostics.trackerEvent("trash_vault added=" + vaulted);
-                } catch (Exception exception) {
-                    ScanDiagnostics.error("trash_vault", "guardPass failed", exception);
-                }
+                // Scanning never opts the user into copying items to the private vault.
                 final int finalScanned = session.cumulativeScannedCount();
                 final int finalFound = session.foundCount;
                 ScanDiagnostics.scanComplete(
@@ -167,12 +210,9 @@ public final class RecoveryCoordinator {
                         session.suspectedDeleted,
                         System.currentTimeMillis() - scanStartedAt
                 );
-                mainHandler.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        callback.onWorkingChanged(false);
-                        callback.onScanComplete(finalScanned, finalFound);
-                    }
+                complete(() -> {
+                    if (session.limitReached) callback.onResultLimitReached();
+                    callback.onScanComplete(finalScanned, finalFound);
                 });
             }
         });
@@ -185,14 +225,14 @@ public final class RecoveryCoordinator {
             final ScanSession session,
             final ScanMode scanMode
     ) {
-        final AlgorithmContext algorithmContext = new AlgorithmContext(context, type);
+        final AlgorithmContext algorithmContext = new AlgorithmContext(context, type, false);
         final PhaseTracker phaseTracker = new PhaseTracker(type);
         final String[] currentAlgorithmId = {null};
         final int[] foundAtAlgorithmStart = {0};
         algorithmRunner.run(scanMode, type, algorithmContext, new AlgorithmRunner.Delegate() {
             @Override
             public boolean isCancelled() {
-                return cancelled.get();
+                return cancelled.get() || session.limitReached;
             }
 
             @Override
@@ -220,10 +260,22 @@ public final class RecoveryCoordinator {
 
             @Override
             public void onCandidate(RecoveryCandidate candidate, ScanProgressTracker.Phase phase) {
-                RecoveryItem item = RecoveryCandidateMapper.toRecoveryItem(candidate, type);
-                if (item == null) {
-                    return;
+                if (cancelled.get() || session.limitReached) return;
+                RecoveryItem item = type == null ? RecoveryCandidateMapper.anyType(candidate)
+                        : RecoveryCandidateMapper.toRecoveryItem(candidate, type);
+                if (item == null || item.sourceKind == RecoverySourceKind.VISIBLE_SHARED_FILE) return;
+                // Even without counting tables, a JPEG needs SOI, a frame, a scan,
+                // at least one entropy byte and EOI. A signature alone is not a copy.
+                if (item.recoverable && "image/jpeg".equals(candidate.mimeDetected)
+                        && item.size > 0 && item.size < 28) return;
+                if (item.sourceKind == RecoverySourceKind.ACCESSIBLE_SIGNATURE_MATCH) {
+                    if (!AccessibleSignatureSnifferAlgorithm.hasRecoveryEvidence(item.path)) return;
+                    if ("image/jpeg".equals(candidate.mimeDetected) && item.expectedSha256 == null) return;
                 }
+                item = RecoveryCopier.checked(context, item);
+                if (cancelled.get()) return;
+                if (item.expectedSha256 != null && item.recoverable
+                        && !session.cacheDigests.add(item.expectedSha256)) return;
                 acceptItem(item, deduper, pendingBatch, session, phase);
                 long now = System.currentTimeMillis();
                 if (progressThrottler.shouldUpdate(now)) {
@@ -233,25 +285,14 @@ public final class RecoveryCoordinator {
 
             @Override
             public void onProgress(int processed, String currentPath, ScanProgressTracker.Phase phase) {
+                if (cancelled.get()) return;
                 phaseTracker.updateProcessed(processed);
-                if (currentAlgorithmId[0] != null && scanMode == ScanMode.EXPERIMENTAL_ALL) {
-                    postAlgorithmProgress(
-                            currentAlgorithmId[0],
-                            processed,
-                            session.foundCount - foundAtAlgorithmStart[0]
-                    );
-                }
-                if (phase == ScanProgressTracker.Phase.FILE_SCAN) {
-                    session.scannedCount = processed;
-                } else if (phase == ScanProgressTracker.Phase.MEDIASTORE) {
-                    session.mediastoreProcessed = processed;
+                session.scannedCount = Math.max(session.scannedCount, processed);
+                if (progressThrottler.shouldUpdate(System.currentTimeMillis())) {
                     postPhaseProgress(phase, processed);
-                } else if (phase == ScanProgressTracker.Phase.CACHE) {
-                    session.cacheFilesScanned = processed;
-                    postPhaseProgress(phase, processed);
-                }
-                long now = System.currentTimeMillis();
-                if (progressThrottler.shouldUpdate(now)) {
+                    if (currentAlgorithmId[0] != null) {
+                        postAlgorithmProgress(currentAlgorithmId[0], processed, session.foundCount - foundAtAlgorithmStart[0]);
+                    }
                     ScanDiagnostics.phaseProgress(phase, processed, session.foundCount);
                     postProgress(session.cumulativeScannedCount(), session.foundCount, currentPath);
                 }
@@ -264,7 +305,14 @@ public final class RecoveryCoordinator {
 
             @Override
             public void onAlgorithmEvent(AlgorithmEvent event) {
-                if (event.kind == AlgorithmEvent.Kind.ALGORITHM_START) {
+                if (event.kind == AlgorithmEvent.Kind.ALGORITHM_PARTIAL) {
+                    if (session.partialSourceReported) return;
+                    session.partialSourceReported = true;
+                    ScanDiagnostics.trackerEvent("algorithm_partial id=" + event.algorithmId
+                            + " reason=" + event.reason);
+                } else if (event.kind == AlgorithmEvent.Kind.ALGORITHM_START) {
+                    session.completedTypeScannedCount += session.scannedCount;
+                    session.scannedCount = 0;
                     currentAlgorithmId[0] = event.algorithmId;
                     foundAtAlgorithmStart[0] = session.foundCount;
                 } else if (event.kind == AlgorithmEvent.Kind.ALGORITHM_END
@@ -272,9 +320,7 @@ public final class RecoveryCoordinator {
                         || event.kind == AlgorithmEvent.Kind.ALGORITHM_ERROR) {
                     currentAlgorithmId[0] = null;
                 }
-                if (scanMode == ScanMode.EXPERIMENTAL_ALL) {
-                    postAlgorithmEvent(event);
-                }
+                postAlgorithmEvent(event);
             }
         });
         phaseTracker.closeOpenPhase(session);
@@ -298,10 +344,9 @@ public final class RecoveryCoordinator {
     }
 
     public void recoverSelected(final List<RecoveryItem> selected) {
-        cancelled.set(false);
-        callback.onWorkingChanged(true);
+        if (!beginWork()) return;
 
-        executor.execute(new Runnable() {
+        runWorker(new Runnable() {
             @Override
             public void run() {
                 int success = 0;
@@ -312,14 +357,16 @@ public final class RecoveryCoordinator {
                         break;
                     }
                     try {
-                        lastOutput = RecoveryCopier.copyToRecoveryDirectory(context, item);
+                        final File output = RecoveryCopier.copyToRecoveryDirectory(context, item);
+                        lastOutput = output;
+                        deliver(() -> callback.onCopyCommitted(item, output));
                         success++;
                     } catch (Exception exception) {
                         failed++;
                     }
                     final int progressSuccess = success;
                     final int progressFailed = failed;
-                    mainHandler.post(new Runnable() {
+                    deliver(new Runnable() {
                         @Override
                         public void run() {
                             callback.onRecoverProgress(progressSuccess, progressFailed);
@@ -330,13 +377,7 @@ public final class RecoveryCoordinator {
                 final int finalSuccess = success;
                 final int finalFailed = failed;
                 final File output = lastOutput;
-                mainHandler.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        callback.onWorkingChanged(false);
-                        callback.onRecoverComplete(finalSuccess, finalFailed, output);
-                    }
-                });
+                complete(() -> callback.onRecoverComplete(finalSuccess, finalFailed, output));
             }
         });
     }
@@ -353,10 +394,7 @@ public final class RecoveryCoordinator {
         }
         session.foundCount++;
         session.recordSource(item);
-        if (sourcePhase == ScanProgressTracker.Phase.MEDIASTORE) {
-            session.mediastoreProcessed++;
-            postPhaseProgress(sourcePhase, session.mediastoreProcessed);
-        }
+        session.limitReached = session.foundCount >= RecoveryState.MAX_ITEMS;
         pendingBatch.add(item);
         if (pendingBatch.size() >= ScanLimits.ITEM_BATCH_SIZE) {
             flushBatch(pendingBatch);
@@ -369,7 +407,7 @@ public final class RecoveryCoordinator {
         }
         final ArrayList<RecoveryItem> batch = new ArrayList<>(pendingBatch);
         pendingBatch.clear();
-        mainHandler.post(new Runnable() {
+        deliver(new Runnable() {
             @Override
             public void run() {
                 callback.onItemsBatch(batch);
@@ -377,99 +415,36 @@ public final class RecoveryCoordinator {
         });
     }
 
-    private void awaitPrepareComplete(final int totalEntries) {
-        final CountDownLatch latch = new CountDownLatch(1);
-        mainHandler.post(new Runnable() {
-            @Override
-            public void run() {
-                callback.onPrepareComplete(totalEntries);
-                latch.countDown();
-            }
-        });
-        try {
-            latch.await();
-        } catch (InterruptedException exception) {
-            Thread.currentThread().interrupt();
-        }
+    private void awaitPrepareComplete(int total) {
+        deliver(() -> callback.onPrepareComplete(total));
     }
 
-    private void postPrepareProgress(final int countedSoFar, final String currentPath) {
-        mainHandler.post(new Runnable() {
-            @Override
-            public void run() {
-                callback.onPrepareProgress(countedSoFar, currentPath);
-            }
-        });
+    private void postPrepareProgress(int count, String path) {
+        deliver(() -> callback.onPrepareProgress(count, path));
     }
 
-    private void awaitScanTypeChanged(final RecoveryType type, final int typeIndex, final int typeCount) {
-        final CountDownLatch latch = new CountDownLatch(1);
-        mainHandler.post(new Runnable() {
-            @Override
-            public void run() {
-                callback.onScanTypeChanged(type, typeIndex, typeCount);
-                latch.countDown();
-            }
-        });
-        try {
-            latch.await();
-        } catch (InterruptedException exception) {
-            Thread.currentThread().interrupt();
-        }
+    private void awaitScanTypeChanged(RecoveryType type, int index, int count) {
+        deliver(() -> callback.onScanTypeChanged(type, index, count));
     }
 
-    private void postScanPhase(final ScanProgressTracker.Phase phase) {
-        mainHandler.post(new Runnable() {
-            @Override
-            public void run() {
-                callback.onScanPhaseChanged(phase);
-            }
-        });
+    private void postScanPhase(ScanProgressTracker.Phase phase) {
+        deliver(() -> callback.onScanPhaseChanged(phase));
     }
 
-    private void postPhaseProgress(final ScanProgressTracker.Phase phase, final int processedCount) {
-        mainHandler.post(new Runnable() {
-            @Override
-            public void run() {
-                callback.onPhaseProgress(phase, processedCount);
-            }
-        });
+    private void postPhaseProgress(ScanProgressTracker.Phase phase, int processed) {
+        deliver(() -> callback.onPhaseProgress(phase, processed));
     }
 
-    private void postWorkingChanged(final boolean working) {
-        mainHandler.post(new Runnable() {
-            @Override
-            public void run() {
-                callback.onWorkingChanged(working);
-            }
-        });
+    private void postAlgorithmEvent(AlgorithmEvent event) {
+        deliver(() -> callback.onAlgorithmEvent(event));
     }
 
-    private void postAlgorithmEvent(final AlgorithmEvent event) {
-        mainHandler.post(new Runnable() {
-            @Override
-            public void run() {
-                callback.onAlgorithmEvent(event);
-            }
-        });
+    private void postAlgorithmProgress(String id, int processed, int found) {
+        deliver(() -> callback.onAlgorithmProgress(id, processed, found));
     }
 
-    private void postAlgorithmProgress(final String algorithmId, final int processed, final int found) {
-        mainHandler.post(new Runnable() {
-            @Override
-            public void run() {
-                callback.onAlgorithmProgress(algorithmId, processed, found);
-            }
-        });
-    }
-
-    private void postProgress(final int scannedCount, final int foundCount, final String currentPath) {
-        mainHandler.post(new Runnable() {
-            @Override
-            public void run() {
-                callback.onProgress(scannedCount, foundCount, currentPath);
-            }
-        });
+    private void postProgress(int scanned, int found, String path) {
+        deliver(() -> callback.onProgress(scanned, found, path));
     }
 
     private final class PhaseTracker {
@@ -509,11 +484,12 @@ public final class RecoveryCoordinator {
         int scannedCount;
         int completedTypeScannedCount;
         int foundCount;
-        int mediastoreProcessed;
-        int cacheFilesScanned;
+        boolean limitReached;
+        boolean partialSourceReported;
         int sourceVisible;
         int sourceMediastore;
         int sourceCache;
+        final java.util.Set<String> cacheDigests = new java.util.HashSet<>();
         int suspectedDeleted;
 
         int cumulativeScannedCount() {

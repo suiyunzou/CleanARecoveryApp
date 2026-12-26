@@ -31,6 +31,7 @@ import com.example.cleanrecovery.ui.widget.GlassToast;
 
 import com.example.cleanrecovery.R;
 import com.example.cleanrecovery.ui.browser.BrowserDatabaseHelper;
+import com.example.cleanrecovery.ui.browser.BrowserBackupFlow;
 import com.example.cleanrecovery.ui.browser.ViaUi;
 import com.example.cleanrecovery.ui.widget.SystemUiHelper;
 
@@ -61,6 +62,7 @@ abstract class BrowserLibraryBaseActivity extends Activity {
 
     private static final int REQ_EDITOR = 4001;
     private static final int REQ_IMPORT = 4002;
+    private static final int REQ_EXPORT = 4003;
 
     static final int MODE_BOOKMARKS = 0;
     static final int MODE_HISTORY = 1;
@@ -91,6 +93,8 @@ abstract class BrowserLibraryBaseActivity extends Activity {
     private final List<String> bookmarkRowKeys = new ArrayList<>();
     private PopupWindow bookmarkMorePopup;
     /** 历史页多选编辑模式（对齐 Via：列表内勾选，底栏 全选/删除/完成）。 */
+    private static final int HISTORY_PAGE_SIZE = 80;
+    private int historyOffset;
     private boolean historyEditMode = false;
     private final HashSet<Long> historySelected = new HashSet<>();
     /** 当前渲染出的历史行 id（去重后），用于全选切换。 */
@@ -174,7 +178,7 @@ abstract class BrowserLibraryBaseActivity extends Activity {
         search.setHintTextColor(0xffb0b0b0);
         search.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { query = s.toString().trim().toLowerCase(Locale.ROOT); renderList(); renderBottom(); }
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { query = s.toString().trim().toLowerCase(Locale.ROOT); historyOffset = 0; renderList(); renderBottom(); }
             @Override public void afterTextChanged(Editable s) {}
         });
         LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(-1, dp(40));
@@ -257,7 +261,7 @@ abstract class BrowserLibraryBaseActivity extends Activity {
         if (bookmarkFolder.isEmpty()) {
             search.setHint("搜索");
         } else {
-            search.setHint(getString(R.string.via_search_hint_folder, bookmarkFolder));
+            search.setHint(getString(R.string.via_search_hint_folder, db.folderTitle(bookmarkFolder)));
         }
         List<BrowserDatabaseHelper.Entry> rows = sortBookmarks(db.listBookmarks());
         int shown = 0;
@@ -265,7 +269,7 @@ abstract class BrowserLibraryBaseActivity extends Activity {
         {
             for (String folder : sortFolders(db.listFolders())) {
                 if (!db.folderParent(folder).equals(bookmarkFolder)) continue;
-                if (!match(folder, "")) continue;
+                if (!match(db.folderTitle(folder), "")) continue;
                 addFolderRow(folder);
                 shown++;
             }
@@ -410,20 +414,28 @@ abstract class BrowserLibraryBaseActivity extends Activity {
             }
             if (!excluded) targets.add(folder);
         }
+        String[] labels = new String[targets.size()];
+        for (int i = 0; i < labels.length; i++) labels[i] = db.folderPath(targets.get(i));
         new ViaDialogBuilder(this).setTitle("选择文件夹")
-                .setItems(targets.toArray(new String[0]), (d, which) -> moveSelectionTo(targets.get(which)))
+                .setItems(labels, (d, which) -> moveSelectionTo(targets.get(which), false))
                 .setNeutralButton(R.string.via_new_folder, (d, w) -> ViaUi.inputDialog(this, "新建文件夹",
                         new ViaUi.InputField("标题", ""), null, false, null, (values, check) -> {
-                            if (db.addFolder(values[0])) moveSelectionTo(values[0].trim());
+                            moveSelectionTo(values[0].trim(), true);
                         })).setNegativeButton(android.R.string.cancel, null).show();
     }
 
-    private void moveSelectionTo(String folder) {
-        for (BrowserDatabaseHelper.Entry e : db.listBookmarks()) {
-            if (bookmarkSelected.contains("b:" + e.id)) db.updateBookmark(e.id, e.title, e.url, folder);
+    private void moveSelectionTo(String folder, boolean create) {
+        try {
+            if (db.moveSelection(bookmarkSelected, folder, create)) {
+                bookmarkSelected.clear();
+                renderList();
+                renderBottom();
+                return;
+            }
+        } catch (android.database.SQLException failure) {
+            android.util.Log.w("BrowserLibrary", "Could not commit bookmark move");
         }
-        for (String key : bookmarkSelected) if (key.startsWith("f:")) db.moveFolder(key.substring(2), folder);
-        bookmarkSelected.clear(); renderList(); renderBottom();
+        GlassToast.makeText(this, "未移动任何项目，请检查目录是否重名或已被移除", GlassToast.LENGTH_LONG).show();
     }
 
     private void renderClosedTabs() {
@@ -519,7 +531,7 @@ abstract class BrowserLibraryBaseActivity extends Activity {
     private void addFolderRow(String name) {
         LinearLayout row = baseIconRow();
         addLibraryIcon(row, null);
-        TextView tv = rowText(name);
+        TextView tv = rowText(db.folderTitle(name));
         tv.setPadding(0, 0, 0, 0);
         row.addView(tv, new LinearLayout.LayoutParams(0, -2, 1));
         row.setOnClickListener(v -> { bookmarkFolder = name; renderList(); renderBottom(); });
@@ -649,14 +661,14 @@ abstract class BrowserLibraryBaseActivity extends Activity {
                 getString(R.string.via_bk_delete)
         };
         new ViaDialogBuilder(this)
-                .setTitle(name)
+                .setTitle(db.folderTitle(name))
                 .setItems(items, (dialog, which) -> {
                     switch (which) {
                         case 0: openFolderResult(name, ACTION_FOLDER_BG); break;
                         case 1: openFolderResult(name, ACTION_FOLDER_NEWTAB); break;
                         case 2:
                             ViaUi.inputDialog(this, getString(R.string.via_bk_edit),
-                                    new ViaUi.InputField(getString(R.string.via_bk_field_title), name),
+                                    new ViaUi.InputField(getString(R.string.via_bk_field_title), db.folderTitle(name)),
                                     null, false, null,
                                     (values, check) -> {
                                         if (db.renameFolder(name, values[0].trim())) {
@@ -740,15 +752,18 @@ abstract class BrowserLibraryBaseActivity extends Activity {
 
     private void renderHistory() {
         historyRowIds.clear();
-        List<BrowserDatabaseHelper.Entry> raw = db.listHistory();
-        HashSet<String> seen = new HashSet<>();
+        List<BrowserDatabaseHelper.Entry> raw = db.historyPage(query, historyOffset, HISTORY_PAGE_SIZE + 1);
+        if (raw.isEmpty() && historyOffset > 0) {
+            historyOffset = 0;
+            raw = db.historyPage(query, 0, HISTORY_PAGE_SIZE + 1);
+        }
+        if (historyOffset > 0) addHistoryPager("上一页", -HISTORY_PAGE_SIZE);
         String today = dayFmt.format(new Date());
         String yesterday = dayFmt.format(new Date(System.currentTimeMillis() - 86400000L));
         boolean todayTitle = false, yesterdayTitle = false, olderTitle = false;
         int count = 0;
         for (BrowserDatabaseHelper.Entry e : raw) {
-            if (TextUtils.isEmpty(e.url) || seen.contains(e.url) || !match(e.title, e.url)) continue;
-            seen.add(e.url);
+            if (count >= HISTORY_PAGE_SIZE) break;
             String d = dayFmt.format(new Date(e.time));
             if (d.equals(today) && !todayTitle) { addSection("今天"); todayTitle = true; }
             else if (d.equals(yesterday) && !yesterdayTitle) { addSection("昨天"); yesterdayTitle = true; }
@@ -775,6 +790,25 @@ abstract class BrowserLibraryBaseActivity extends Activity {
         }
         if (count == 0) addEmpty(R.string.via_history_empty);
         historySelected.retainAll(historyRowIds);
+        if (raw.size() > HISTORY_PAGE_SIZE) addHistoryPager("下一页", HISTORY_PAGE_SIZE);
+    }
+
+    private void addHistoryPager(String label, int delta) {
+        TextView action = rowText(label);
+        action.setGravity(Gravity.CENTER);
+        action.setMinHeight(dp(48));
+        action.setTextColor(getColor(R.color.core_accent));
+        action.setOnClickListener(v -> {
+            historyOffset = Math.max(0, historyOffset + delta);
+            historySelected.clear();
+            renderList();
+            renderBottom();
+            listBox.post(() -> {
+                if (listBox.getParent() instanceof android.widget.ScrollView)
+                    ((android.widget.ScrollView) listBox.getParent()).scrollTo(0, 0);
+            });
+        });
+        listBox.addView(action, new LinearLayout.LayoutParams(-1, -2));
     }
 
     private void renderOffline() {
@@ -978,19 +1012,13 @@ abstract class BrowserLibraryBaseActivity extends Activity {
                 getString(R.string.via_history_range_7days),
                 getString(R.string.via_history_range_all)
         };
-        List<BrowserDatabaseHelper.Entry> all = db.listHistory();
-        // 对齐 Via：条数为 0 或与前一项相同的范围不展示；大范围排在前面
+        // 全部时间还会清搜索词和返回栈，不能与条数相同的有限范围合并。
         List<String> options = new ArrayList<>();
         List<Long> picked = new ArrayList<>();
         List<String> pickedLabels = new ArrayList<>();
-        int lastCount = 0;
         for (int i = starts.length - 1; i >= 0; i--) {
-            int n = 0;
-            for (BrowserDatabaseHelper.Entry e : all) {
-                if (e.time >= starts[i]) n++;
-            }
-            if (n == 0 || n == lastCount) continue;
-            lastCount = n;
+            int n = db.historyCountSince(starts[i]);
+            if (n == 0 && starts[i] != 0) continue;
             options.add(labels[i] + " (" + n + ")");
             picked.add(starts[i]);
             pickedLabels.add(labels[i]);
@@ -1001,8 +1029,11 @@ abstract class BrowserLibraryBaseActivity extends Activity {
 
     private void confirmClearHistoryRange(long sinceMs, String label) {
         showLibraryConfirm(getString(R.string.via_history_clear_browsing),
-                getString(R.string.via_history_clear_confirm, label), () -> {
-                    db.clearHistorySince(sinceMs);
+                sinceMs <= 0 ? "清除全部访问历史、搜索词和网页返回栈？保留目前打开的标签和单独的关闭标签列表。"
+                        : getString(R.string.via_history_clear_confirm, label) + " 仅删除该期间的访问记录。", () -> {
+                    if (sinceMs <= 0) com.example.cleanrecovery.ui.browser.BrowserDataCleaner.clearHistory(this);
+                    else db.clearHistorySince(sinceMs);
+                    historyOffset = 0;
                     exitHistoryEditMode();
                     renderList();
                 });
@@ -1138,11 +1169,12 @@ abstract class BrowserLibraryBaseActivity extends Activity {
 
     /** 添加书签弹窗（基准 55：标题/地址/目录 + 添加到主页收藏 + 取消·确定）。 */
     private void addBookmarkDialog() {
+        String[] folderKey = {bookmarkFolder.isEmpty() ? "根目录" : bookmarkFolder};
         ViaUi.inputDialog(this, getString(R.string.via_menu_add_bookmark),
                 new ViaUi.InputField[]{
                         new ViaUi.InputField(getString(R.string.via_bk_field_title), ""),
                         new ViaUi.InputField(getString(R.string.via_bk_field_url), "https://"),
-                        bookmarkFolderField()
+                        bookmarkFolderField(folderKey)
                 },
                 getString(R.string.via_add_to_home_fav), false,
                 null,
@@ -1151,7 +1183,10 @@ abstract class BrowserLibraryBaseActivity extends Activity {
                     String url = values[1].trim();
                     if (url.isEmpty()) return;
                     if (title.isEmpty()) title = url;
-                    db.addBookmark(title, url, values[2].trim());
+                    if (!db.addBookmark(title, url, folderKey[0])) {
+                        GlassToast.makeText(this, "未能保存书签，请重试", GlassToast.LENGTH_SHORT).show();
+                        return;
+                    }
                     if (toHome) db.addQuickLink(title, url);
                     GlassToast.makeText(this, R.string.via_bookmark_added_current,
                             GlassToast.LENGTH_SHORT).show();
@@ -1159,22 +1194,25 @@ abstract class BrowserLibraryBaseActivity extends Activity {
                 });
     }
 
-    private ViaUi.InputField bookmarkFolderField() {
-        ViaUi.InputField field = new ViaUi.InputField("目录",
-                bookmarkFolder.isEmpty() ? "根目录" : bookmarkFolder);
-        field.onFieldClick = target -> pickFolder(target);
+    private ViaUi.InputField bookmarkFolderField(String[] folderKey) {
+        ViaUi.InputField field = new ViaUi.InputField("目录", db.folderPath(folderKey[0]));
+        field.onFieldClick = target -> pickFolder(target, folderKey);
         return field;
     }
 
     /** 目录只读行 → 选择器（根目录/已有文件夹/新建文件夹…）。 */
-    private void pickFolder(EditText target) {
+    private void pickFolder(EditText target, String[] folderKey) {
         List<String> folders = new ArrayList<>();
         folders.add("根目录");
         folders.addAll(db.listFolders());
-        String[] options = folders.toArray(new String[0]);
+        String[] options = new String[folders.size()];
+        for (int i = 0; i < options.length; i++) options[i] = db.folderPath(folders.get(i));
         new ViaDialogBuilder(this)
                 .setTitle(R.string.via_pick_folder)
-                .setItems(options, (dialog, which) -> target.setText(options[which]))
+                .setItems(options, (dialog, which) -> {
+                    folderKey[0] = folders.get(which);
+                    target.setText(options[which]);
+                })
                 .setNeutralButton(R.string.via_new_folder_dots, (d, w) ->
                         ViaUi.inputDialog(this, getString(R.string.via_new_folder),
                                 new ViaUi.InputField(getString(R.string.via_bk_field_title), ""),
@@ -1182,8 +1220,12 @@ abstract class BrowserLibraryBaseActivity extends Activity {
                                 (values, check) -> {
                                     String n = values[0].trim();
                                     if (!n.isEmpty()) {
-                                        db.addFolder(n);
-                                        target.setText(n);
+                                        String key = db.createFolder(n, "");
+                                        if (key != null) {
+                                            folderKey[0] = key;
+                                            target.setText(db.folderPath(key));
+                                        } else GlassToast.makeText(this, R.string.via_bk_folder_exists,
+                                                GlassToast.LENGTH_SHORT).show();
                                     }
                                 }))
                 .show();
@@ -1217,135 +1259,11 @@ abstract class BrowserLibraryBaseActivity extends Activity {
         startActivityForResult(it, REQ_IMPORT);
     }
 
-    /**
-     * 导入书签：解析 Netscape HTML，保留 <H3>/<DL> 文件夹层级。
-     * 文件夹落在层级名内（与 Via 一致）；重复文件夹自动合并到同名目录。
-     */
-    private void handleImportResult(Intent data) {
-        try {
-            String html = readTextStream(getContentResolver().openInputStream(data.getData()));
-            if (html == null) return;
-            java.util.regex.Matcher m = java.util.regex.Pattern
-                    .compile("<h3\\b[^>]*>(.*?)</h3>|<a\\b[^>]*?href=(?:\"([^\"]*)\"|'([^']*)')[^>]*>(.*?)</a>|<dl[^>]*>|</dl",
-                            java.util.regex.Pattern.CASE_INSENSITIVE | java.util.regex.Pattern.DOTALL)
-                    .matcher(html);
-            // ArrayDeque 不允许 null，用 "" 表示无标题层级（如顶层 <DL>）
-            java.util.ArrayDeque<String> folders = new java.util.ArrayDeque<>();
-            String pendingFolder = null;
-            int count = 0;
-            while (m.find()) {
-                String h3 = m.group(1);
-                if (h3 != null) {
-                    pendingFolder = stripTags(h3);
-                    continue;
-                }
-                String tag = m.group(0).toLowerCase(Locale.ROOT);
-                if (tag.startsWith("<dl")) {
-                    String folder = pendingFolder;
-                    pendingFolder = null;
-                    if (folder != null && !folder.isEmpty()) {
-                        db.addFolder(folder);
-                        for (String parent : folders) if (!parent.isEmpty()) { db.moveFolder(folder, parent); break; }
-                        folders.push(folder);
-                    } else {
-                        folders.push("");
-                    }
-                } else if (tag.startsWith("</dl")) {
-                    if (!folders.isEmpty()) folders.pop();
-                } else {
-                    String url = m.group(2) != null ? m.group(2) : m.group(3);
-                    String title = stripTags(m.group(4) == null ? "" : m.group(4));
-                    if (url == null || url.trim().isEmpty()) continue;
-                    String folder = "根目录";
-                    for (String f : folders) {
-                        if (f != null && !f.isEmpty()) { folder = f; break; }
-                    }
-                    db.addBookmark(title.isEmpty() ? url.trim() : title, url.trim(), folder);
-                    count++;
-                }
-            }
-            renderList();
-            GlassToast.makeText(this, getString(R.string.via_bk_import_done, count),
-                    GlassToast.LENGTH_SHORT).show();
-        } catch (Exception e) {
-            GlassToast.makeText(this, getString(R.string.via_bk_import_failed,
-                    e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()),
-                    GlassToast.LENGTH_SHORT).show();
-        }
-    }
-
-    /** 反转义 HTML 实体并去掉内嵌标签。 */
-    private String stripTags(String html) {
-        String text = html.replaceAll("<[^>]+>", "").trim();
-        return text.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
-                .replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'");
-    }
-
-    private String readTextStream(java.io.InputStream in) throws Exception {
-        if (in == null) return null;
-        java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
-        byte[] buf = new byte[8192];
-        int n;
-        while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
-        in.close();
-        return bos.toString("UTF-8");
-    }
-
-    /** 备份书签：导出 Netscape HTML 到系统下载目录（API<29 落应用目录）。 */
     private void backupBookmarks() {
-        StringBuilder sb = new StringBuilder();
-        sb.append("<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n<TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n");
-        for (String folder : db.listFolders()) {
-            if (db.folderParent(folder).isEmpty()) appendFolderBackup(sb, folder);
-        }
-        for (BrowserDatabaseHelper.Entry e : sortBookmarks(db.listBookmarks())) {
-            if (!"根目录".equals(e.folder)) continue;
-            sb.append("    <DT><A HREF=\"").append(esc(e.url)).append("\">")
-                    .append(esc(e.title)).append("</A>\n");
-        }
-        sb.append("</DL><p>\n");
-        String name = "via_bookmarks_backup.html";
-        try {
-            String where;
-            if (android.os.Build.VERSION.SDK_INT >= 29) {
-                android.content.ContentValues cv = new android.content.ContentValues();
-                cv.put(android.provider.MediaStore.Downloads.DISPLAY_NAME, name);
-                cv.put(android.provider.MediaStore.Downloads.MIME_TYPE, "text/html");
-                Uri uri = getContentResolver().insert(
-                        android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
-                try (OutputStream os = getContentResolver().openOutputStream(uri)) {
-                    os.write(sb.toString().getBytes("UTF-8"));
-                }
-                where = "Download/" + name;
-            } else {
-                File dir = getExternalFilesDir(android.os.Environment.DIRECTORY_DOCUMENTS);
-                File out = new File(dir, name);
-                java.io.FileOutputStream fo = new java.io.FileOutputStream(out);
-                fo.write(sb.toString().getBytes("UTF-8"));
-                fo.close();
-                where = out.getAbsolutePath();
-            }
-            GlassToast.makeText(this, getString(R.string.via_bk_backup_done, where),
-                    GlassToast.LENGTH_LONG).show();
-        } catch (Exception e) {
-            GlassToast.makeText(this, getString(R.string.via_bk_export_failed,
-                    e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()),
-                    GlassToast.LENGTH_SHORT).show();
-        }
-    }
-
-    private String esc(String s) {
-        return s == null ? "" : s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
-    }
-
-    private void appendFolderBackup(StringBuilder out, String folder) {
-        out.append("<DT><H3>").append(esc(folder)).append("</H3>\n<DL><p>\n");
-        for (String child : db.listFolders()) if (db.folderParent(child).equals(folder)) appendFolderBackup(out, child);
-        for (BrowserDatabaseHelper.Entry e : sortBookmarks(db.listBookmarks())) {
-            if (folder.equals(e.folder)) out.append("<DT><A HREF=\"").append(esc(e.url)).append("\">")
-                    .append(esc(e.title)).append("</A>\n");
-        }
-        out.append("</DL><p>\n");
+        startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("text/html")
+                .putExtra(Intent.EXTRA_TITLE, "bookmarks.html"), REQ_EXPORT);
     }
 
     private void persistLibraryPrefs() {
@@ -1360,7 +1278,9 @@ abstract class BrowserLibraryBaseActivity extends Activity {
         if (requestCode == REQ_EDITOR && resultCode == RESULT_OK) {
             renderList();
         } else if (requestCode == REQ_IMPORT && resultCode == RESULT_OK && data != null) {
-            handleImportResult(data);
+            if (data.getData() != null) BrowserBackupFlow.preview(this, data.getData(), true, this::renderList);
+        } else if (requestCode == REQ_EXPORT && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            BrowserBackupFlow.export(this, data.getData(), true, 0, null);
         }
     }
 
@@ -1398,9 +1318,23 @@ abstract class BrowserLibraryBaseActivity extends Activity {
     }
 
     private void deleteOffline(BrowserDatabaseHelper.OfflineEntry e) {
-        db.removeOfflinePage(e.id);
-        try { File f = new File(e.filePath); if (f.isFile()) f.delete(); } catch (Exception ignored) {}
-        renderList();
+        new ViaDialogBuilder(this).setTitle("移除离线网页？").setMessage(e.title)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton("移除", (dialog, which) -> {
+                    try {
+                        File documents = getExternalFilesDir(android.os.Environment.DIRECTORY_DOCUMENTS);
+                        if (documents == null) throw new java.io.IOException();
+                        File root = new File(documents, "OfflinePages").getCanonicalFile();
+                        File page = new File(e.filePath).getCanonicalFile();
+                        if (!root.equals(page.getParentFile()) || !page.getName().endsWith(".mht"))
+                            throw new java.io.IOException();
+                        if (page.exists() && (!page.isFile() || !page.delete())) throw new java.io.IOException();
+                        if (!db.removeOfflinePage(e.id)) throw new java.io.IOException();
+                        renderList();
+                    } catch (java.io.IOException | RuntimeException error) {
+                        GlassToast.makeText(this, "移除未完成，请检查存储后重试", GlassToast.LENGTH_LONG).show();
+                    }
+                }).show();
     }
 
     private void finishWithLibraryAction(String action) {

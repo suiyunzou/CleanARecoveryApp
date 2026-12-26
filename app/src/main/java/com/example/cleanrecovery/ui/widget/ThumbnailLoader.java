@@ -22,7 +22,9 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public final class ThumbnailLoader {
-    private static final ExecutorService EXECUTOR = Executors.newFixedThreadPool(2);
+    private static final java.util.concurrent.ThreadPoolExecutor EXECUTOR = new java.util.concurrent.ThreadPoolExecutor(
+            2, 2, 10L, java.util.concurrent.TimeUnit.SECONDS, new java.util.concurrent.LinkedBlockingDeque<>(48),
+            new java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy());
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final int TARGET_PX = 256;
 
@@ -48,66 +50,70 @@ public final class ThumbnailLoader {
     }
 
     public static void loadInto(ImageView target, RecoveryItem item, int placeholderResId) {
-        target.setTag(item.path);
+        cancel(target);
         target.setImageResource(placeholderResId);
         target.setScaleType(ImageView.ScaleType.CENTER_CROP);
-
-        // 1. 先尝试同步命中缓存，避免线程切换开销
-        String cacheKey = RecoveryCache.buildKey(item.path, item.size, item.modifiedAt);
-        Bitmap cached = cache().get(cacheKey);
-        if (cached != null && !cached.isRecycled()) {
-            Object tag = target.getTag();
-            if (tag != null && item.path.equals(tag)) {
-                target.setImageBitmap(cached);
-            }
-            return;
-        }
-
-        EXECUTOR.execute(new Runnable() {
-            @Override
-            public void run() {
-                final Bitmap bitmap = decodeThumbnail(target.getContext(), item);
-                MAIN.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        Object tag = target.getTag();
-                        if (tag == null || !item.path.equals(tag)) {
-                            return;
-                        }
-                        if (bitmap != null) {
-                            target.setImageBitmap(bitmap);
-                            // 写入缓存供下次命中
-                            cache().put(cacheKey, bitmap);
-                        } else {
-                            target.setImageResource(placeholderResId);
-                        }
-                    }
+        if (!item.recoverable || (item.type != RecoveryType.IMAGE && item.type != RecoveryType.VIDEO)) return;
+        Context context = target.getContext().getApplicationContext();
+        java.lang.ref.WeakReference<ImageView> ref = new java.lang.ref.WeakReference<>(target);
+        Request request = new Request();
+        target.setTag(request);
+        request.task = EXECUTOR.submit(() -> {
+            if (Thread.currentThread().isInterrupted()) return;
+            try {
+                String key = RecoveryCache.buildKey(item.path, item.size, item.modifiedAt);
+                Bitmap decoded = cache().get(key);
+                if (decoded == null || decoded.isRecycled()) {
+                    decoded = decodeThumbnail(context, item);
+                    if (Thread.currentThread().isInterrupted() || decoded == null) return;
+                    cache().put(key, decoded);
+                }
+                Bitmap bitmap = decoded;
+                MAIN.post(() -> {
+                    ImageView view = ref.get();
+                    if (view != null && view.getTag() == request && !bitmap.isRecycled()) view.setImageBitmap(bitmap);
                 });
+            } catch (RuntimeException | OutOfMemoryError unavailable) {
+                // The placeholder remains when the provider or thumbnail cache is unavailable.
             }
         });
+    }
+
+    private static final class Request {
+        java.util.concurrent.Future<?> task;
+    }
+
+    public static void cancel(ImageView target) {
+        Object tag = target.getTag();
+        if (tag instanceof Request) {
+            java.util.concurrent.Future<?> task = ((Request) tag).task;
+            if (task != null) {
+                task.cancel(true);
+                if (task instanceof Runnable) EXECUTOR.remove((Runnable) task);
+            }
+            target.setTag(null);
+        }
     }
 
     /** 主动清除指定项的缩略图缓存。 */
     public static void invalidate(String path, long size, long modifiedAt) {
         String key = RecoveryCache.buildKey(path, size, modifiedAt);
-        cache().remove(key);
+        EXECUTOR.execute(() -> cache().remove(key));
     }
 
     /** 清空全部缩略图缓存。 */
     public static void clearCache() {
-        cache().clear();
+        EXECUTOR.execute(() -> cache().clear());
     }
 
     private static Bitmap decodeThumbnail(Context context, RecoveryItem item) {
         if (item.path != null && item.path.startsWith("content://")) {
             return decodeContentThumbnail(context, Uri.parse(item.path), item.type);
         }
+        if (item.type == RecoveryType.IMAGE) return decodeImageSample(context, item);
         File file = item.asFile();
         if (!file.exists() || !file.canRead()) {
             return null;
-        }
-        if (item.type == RecoveryType.IMAGE) {
-            return decodeImageSample(file);
         }
         if (item.type == RecoveryType.VIDEO) {
             return decodeVideoFrame(file);
@@ -158,19 +164,23 @@ public final class ThumbnailLoader {
         }
     }
 
-    private static Bitmap decodeImageSample(File file) {
+    private static Bitmap decodeImageSample(Context context, RecoveryItem item) {
         BitmapFactory.Options bounds = new BitmapFactory.Options();
         bounds.inJustDecodeBounds = true;
-        BitmapFactory.decodeFile(file.getAbsolutePath(), bounds);
+        try (java.io.InputStream input = com.example.cleanrecovery.recovery.RecoveryCopier.openReadable(context, item)) {
+            BitmapFactory.decodeStream(input, null, bounds);
+        } catch (java.io.IOException error) {
+            return null;
+        }
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
             return null;
         }
         BitmapFactory.Options sample = new BitmapFactory.Options();
         sample.inSampleSize = computeSampleSize(bounds.outWidth, bounds.outHeight, TARGET_PX);
         sample.inPreferredConfig = Bitmap.Config.RGB_565;
-        try {
-            return BitmapFactory.decodeFile(file.getAbsolutePath(), sample);
-        } catch (OutOfMemoryError error) {
+        try (java.io.InputStream input = com.example.cleanrecovery.recovery.RecoveryCopier.openReadable(context, item)) {
+            return BitmapFactory.decodeStream(input, null, sample);
+        } catch (java.io.IOException | OutOfMemoryError error) {
             return null;
         }
     }
@@ -190,7 +200,10 @@ public final class ThumbnailLoader {
         MediaMetadataRetriever retriever = new MediaMetadataRetriever();
         try {
             retriever.setDataSource(file.getAbsolutePath());
-            return retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+            if (android.os.Build.VERSION.SDK_INT >= 27) {
+                return retriever.getScaledFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, TARGET_PX, TARGET_PX);
+            }
+            return null;
         } catch (RuntimeException exception) {
             return null;
         } finally {

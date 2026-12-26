@@ -176,7 +176,6 @@ public class BrowserSettingsParityTest {
             prefs.setReaderCss("");
             prefs.setHomeMode(0);
             prefs.setHomeCustomUrl("https://www.baidu.com");
-            prefs.setHomeCustomCss("");
             prefs.dbHelper().removeBookmarkByUrl("https://home-bookmark.parity.test/");
             prefs.dbHelper().removeBookmarkByUrl("https://bookmark.parity.test/");
             prefs.dbHelper().removeBookmarkByUrl("https://cloud-bookmark.parity.test/");
@@ -821,7 +820,7 @@ public class BrowserSettingsParityTest {
         }
     }
 
-    @Test public void cookiePanelCopiesRawValuesAndClearsItsCapturedPage() throws Exception {
+    @Test public void cookiePanelIsReadOnlyForTheCapturedPage() throws Exception {
         String url = "https://cookie-panel.parity.test/nested/page";
         String other = "https://other-cookie-panel.parity.test/";
         CookieManager manager = CookieManager.getInstance();
@@ -846,23 +845,14 @@ public class BrowserSettingsParityTest {
             assertEquals("Copy must retain the raw semicolon-separated cookie header", raw,
                     main(() -> clipboard.getPrimaryClip().getItemAt(0).getText().toString()));
             dialog = main(() -> (AlertDialog) invoke(browser, "showCookiesDialog", new Class<?>[]{String.class}, url));
-            AlertDialog clearDialog = dialog;
+            AlertDialog readOnly = dialog;
             main(() -> {
-                ((TabManager) field(browser, "tabs")).current().url = other;
-                clearDialog.getButton(AlertDialog.BUTTON_NEUTRAL).performClick(); return null;
-            });
-            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-            while (manager.getCookie(url) != null && !manager.getCookie(url).isEmpty() && System.nanoTime() < until) Thread.sleep(30);
-            assertTrue("Root/path/HttpOnly cookies for the dialog's page must be cleared", manager.getCookie(url) == null || manager.getCookie(url).isEmpty());
-            assertTrue("Switching the current tab must not redirect the clear operation", manager.getCookie(other).contains("panel_other=keep"));
-            dialog = main(() -> (AlertDialog) invoke(browser, "showCookiesDialog", new Class<?>[]{String.class}, url));
-            AlertDialog empty = dialog;
-            main(() -> {
-                assertNotNull(findText(empty.getWindow().getDecorView(), "cookie-panel.parity.test 的 Cookies"));
-                assertNotNull(findText(empty.getWindow().getDecorView(), "无 Cookies。"));
-                assertEquals(View.GONE, empty.getButton(AlertDialog.BUTTON_NEUTRAL).getVisibility());
+                android.widget.Button button = readOnly.getButton(AlertDialog.BUTTON_NEUTRAL);
+                assertTrue(button == null || !button.isShown());
                 return null;
             });
+            assertEquals(raw, manager.getCookie(url));
+            assertTrue(manager.getCookie(other).contains("panel_other=keep"));
         } finally {
             AlertDialog last = dialog;
             main(() -> {
@@ -1509,26 +1499,49 @@ public class BrowserSettingsParityTest {
             prefs.dbHelper().addBookmark("Home bookmark parity", "https://home-bookmark.parity.test/");
             prefs.setHomeMode(2);
             invoke(browser, "showHome", new Class<?>[0]);
-            assertNotNull("Bookmark home mode must render saved bookmarks", findText(
-                    browser.findViewById(com.example.cleanrecovery.R.id.browser_home_grid), "Home bookmark parity"));
+            return null;
+        });
+        awaitHomeLabel("Home bookmark parity");
+    }
+
+    private TextView awaitHomeLabel(String title) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        do {
+            TextView label = main(() -> {
+                View found = findText(browser.findViewById(R.id.browser_home_grid), title);
+                return found instanceof TextView && found.isShown() && found.getWidth() > 0
+                        && ((TextView) found).getLayout() != null ? (TextView) found : null;
+            });
+            if (label != null) return label;
+            Thread.sleep(50);
+        } while (System.nanoTime() < deadline);
+        throw new AssertionError("Home grid did not render the fixture title");
+    }
+
+    @Test public void settingsKeepMenuEditorsWithoutHomeSkinEntry() throws Exception {
+        settings = launch(BrowserSettingsActivity.class);
+        main(() -> {
+            View root = settings.getWindow().getDecorView();
+            assertNotNull(findText(root, "通用"));
+            assertNull(findText(root, "定制"));
+            clickSettingRow(root, "通用");
+            assertNull(findText(root, "定制"));
+            assertNotNull(findText(root, "主页"));
+            assertNotNull(findText(root, "定制菜单"));
+            clickSettingRow(root, "定制长按菜单");
+            assertNotNull(findText(root, "复制链接"));
+            assertNotNull(findText(root, "新标签打开"));
+            settings.onBackPressed();
+            assertNotNull(findText(root, "定制菜单"));
             return null;
         });
     }
 
-    @Test public void customizeTabsRevealInlineViaPropertyPanels() throws Exception {
-        settings = launch(BrowserHomeCustomizeActivity.class);
-        main(() -> {
-            View logo = findText(settings.getWindow().getDecorView(), "Logo");
-            assertNotNull(logo);
-            logo.performClick();
-            assertNotNull("Logo tab must reveal the inline width property", findText(settings.getWindow().getDecorView(), "宽度"));
-            assertNotNull("Default Via logo width is adaptive", findText(settings.getWindow().getDecorView(), "自适应"));
-            View search = findText(settings.getWindow().getDecorView(), "搜索框");
-            assertNotNull(search);
-            search.performClick();
-            assertNotNull("Search tab must expose stroke opacity inline", findText(settings.getWindow().getDecorView(), "描边不透明度"));
-            return null;
-        });
+    private static void clickSettingRow(View root, String title) {
+        View row = findText(root, title);
+        assertNotNull(title, row);
+        while (!row.isClickable() && row.getParent() instanceof View) row = (View) row.getParent();
+        assertTrue(title, row.isClickable() && row.performClick());
     }
 
     @Test public void enabledUserScriptExecutesOnItsMatchedPage() throws Exception {
@@ -1562,19 +1575,6 @@ public class BrowserSettingsParityTest {
                 js("location.href + '|' + document.readyState"));
         assertEquals("A document-start userscript must run before the document's own scripts",
                 "\"ready\"", js("window.paritySeenInline"));
-    }
-
-    @Test public void customHomeCssChangesTheRenderedViaDom() throws Exception {
-        WebView custom = main(() -> {
-            prefs.setHomeCustomCss("#bookmark_part{display:none!important}");
-            invoke(browser, "showHome", new Class<?>[0]);
-            return (WebView) field(browser, "homeCustomWeb");
-        });
-        assertNotNull("Saving homepage CSS must create the Via-compatible homepage renderer", custom);
-        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-        while (!"true".equals(js(custom, "!!document.querySelector('#bookmark_part')")) && System.nanoTime() < until) Thread.sleep(50);
-        assertEquals("Custom CSS must target Via's documented homepage DOM", "\"none\"",
-                js(custom, "getComputedStyle(document.querySelector('#bookmark_part')).display"));
     }
 
     @Test public void nightMaskAndForcedDarkRemainIndependent() throws Exception {
@@ -2483,17 +2483,26 @@ public class BrowserSettingsParityTest {
         });
     }
 
-    @Test public void homeShortcutTitleHasAViaSizedEllipsisBoundary() throws Exception {
+    @Test public void longHomeShortcutTitleStaysInsideItsCell() throws Exception {
+        String title = "A deliberately long homepage shortcut title that must not fill the row";
         main(() -> {
-            String title = "A deliberately long homepage shortcut title that must not fill the row";
+            prefs.setHomeMode(0);
             prefs.dbHelper().addQuickLink(title, "https://home-title.parity.test/");
-            invoke(browser, "renderHomeGrid", new Class<?>[0]);
-            TextView label = (TextView) findText(
-                    browser.findViewById(R.id.browser_home_grid), title);
-            assertNotNull(label);
-            assertTrue("A homepage shortcut title needs a fixed compact ellipsis boundary",
-                    label.getLayoutParams().width > 0
-                            && label.getLayoutParams().width <= dp(browser, 96));
+            invoke(browser, "showHome", new Class<?>[0]);
+            return null;
+        });
+        TextView label = awaitHomeLabel(title);
+        main(() -> {
+            ViewGroup grid = browser.findViewById(R.id.browser_home_grid);
+            View cell = label;
+            while (cell.getParent() instanceof View && cell.getParent() != grid) {
+                cell = (View) cell.getParent();
+            }
+            assertSame(grid, cell.getParent());
+            assertTrue(cell.getWidth() < browser.findViewById(R.id.browser_home_scroll).getWidth());
+            assertTrue(label.getWidth() <= cell.getWidth());
+            assertTrue("Overflow must be ellipsized or wrapped",
+                    label.getLayout().getEllipsisCount(0) > 0 || label.getLineCount() > 1);
             return null;
         });
     }
@@ -2533,10 +2542,6 @@ public class BrowserSettingsParityTest {
             }
         }
         return null;
-    }
-
-    private static int dp(Activity activity, int value) {
-        return (int) (value * activity.getResources().getDisplayMetrics().density + 0.5f);
     }
 
     private static EditText findInputByHint(View view, String hint) {

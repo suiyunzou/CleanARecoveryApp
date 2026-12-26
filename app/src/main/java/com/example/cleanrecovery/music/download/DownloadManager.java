@@ -5,8 +5,14 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.StatFs;
-import android.util.Log;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
+import android.system.StructStat;
 
+import com.example.cleanrecovery.R;
+import com.example.cleanrecovery.storage.StorageAccessController;
+import com.example.cleanrecovery.util.NewFileCommit;
 import com.example.cleanrecovery.music.api.AudioFormatDetector;
 import com.example.cleanrecovery.music.api.IMusicDataSource;
 import com.example.cleanrecovery.music.data.DownloadedSong;
@@ -17,7 +23,6 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.HashMap;
@@ -37,7 +42,6 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public class DownloadManager {
 
-    private static final String TAG = "DownloadManager";
     private static final int BUFFER_SIZE = 8 * 1024;
     /** Safety margin kept free on disk after a download completes. */
     private static final long MIN_FREE_BYTES = 50L * 1024 * 1024; // 50 MB
@@ -64,10 +68,11 @@ public class DownloadManager {
     private final IMusicDataSource dataSource;
     private final DownloadStore store;
     private final Context context;
-    private final ExecutorService executor = Executors.newCachedThreadPool();
+    private final ExecutorService executor = Executors.newFixedThreadPool(2);
     private final Handler ui = new Handler(Looper.getMainLooper());
     /** Per-hash cancellation flags. Presence implies an active download. */
     private final Map<String, AtomicLong> active = new HashMap<>();
+    private final java.util.Set<String> deleting = new java.util.HashSet<>();
 
     public DownloadManager(Context ctx, IMusicDataSource dataSource, DownloadStore store) {
         this.context = ctx.getApplicationContext();
@@ -78,15 +83,21 @@ public class DownloadManager {
     /** True when a download for the given hash is currently running. */
     public boolean isDownloading(String hash) {
         synchronized (active) {
-            return hash != null && active.containsKey(hash);
+            return hash != null && (active.containsKey(hash) || deleting.contains(hash));
         }
     }
 
-    /** Begin downloading {@code song} at the given quality. No-op if already running. */
+    /** Every request, including a duplicate, gets exactly one terminal callback. */
     public void enqueue(SongInfo song, String quality, ProgressListener listener) {
-        if (song == null || song.hash == null) return;
+        if (song == null || song.hash == null || song.hash.trim().isEmpty()) {
+            notify(listener, song, State.FAILED, 0, -1, context.getString(R.string.music_download_no_song));
+            return;
+        }
         synchronized (active) {
-            if (active.containsKey(song.hash)) return;
+            if (active.containsKey(song.hash) || deleting.contains(song.hash)) {
+                notify(listener, song, State.FAILED, 0, -1, context.getString(R.string.music_download_in_progress));
+                return;
+            }
             active.put(song.hash, new AtomicLong(-1));
         }
         final String q = quality == null ? QUALITY_STANDARD : quality;
@@ -104,44 +115,21 @@ public class DownloadManager {
 
     // ---- Storage helpers --------------------------------------------------
 
-    /**
-     * Root directory for downloaded music.
-     *
-     * <p>存放在枢统一目录 {@code /storage/emulated/0/DataRecovery/Music/Downloads/}，
-     * 方便用户在系统文件管理器中查找，与应用恢复产物同根目录。
-     * 若外部存储不可用则回退到应用私有目录。</p>
-     */
+    /** Resolve the displayed destination without creating it or silently changing volumes. */
     public File downloadsDir() {
-        File externalRoot = Environment.getExternalStorageDirectory();
-        if (externalRoot == null || !"mounted".equals(Environment.getExternalStorageState())) {
-            // 外部存储不可用：回退到应用私有目录
-            File base = context.getExternalFilesDir(Environment.DIRECTORY_MUSIC);
-            if (base == null) base = new File(context.getFilesDir(), "music");
-            File dir = new File(base, "downloads");
-            if (!dir.exists() && !dir.mkdirs()) {
-                Log.w(TAG, "downloadsDir mkdirs failed: " + dir.getAbsolutePath());
-            }
-            return dir;
-        }
-        // /storage/emulated/0/DataRecovery/Music/Downloads
-        File dir = new File(new File(new File(externalRoot, "DataRecovery"), "Music"), "Downloads");
-        if (!dir.exists() && !dir.mkdirs()) {
-            Log.w(TAG, "downloadsDir mkdirs failed: " + dir.getAbsolutePath());
-            // 创建失败时回退到应用私有目录
-            File base = context.getExternalFilesDir(Environment.DIRECTORY_MUSIC);
-            if (base == null) base = new File(context.getFilesDir(), "music");
-            return new File(base, "downloads");
-        }
-        return dir;
+        return new File(com.example.cleanrecovery.util.PathManager.appRoot(), "Music/Downloads");
     }
 
     /** Free bytes on the volume hosting {@link #downloadsDir()}. */
     public long availableBytes() {
         try {
-            StatFs stat = new StatFs(downloadsDir().getAbsolutePath());
+            File root = downloadsDir();
+            while (root != null && !root.exists()) root = root.getParentFile();
+            if (root == null) return 0;
+            StatFs stat = new StatFs(root.getAbsolutePath());
             return stat.getAvailableBytes();
         } catch (Exception e) {
-            return Long.MAX_VALUE;
+            return 0;
         }
     }
 
@@ -155,7 +143,177 @@ public class DownloadManager {
     public boolean exists(String hash) { return store.exists(hash); }
     public DownloadedSong get(String hash) { return store.get(hash); }
     public java.util.List<DownloadedSong> all() { return store.all(); }
-    public void delete(String hash) { store.delete(hash); }
+    /** Delete only the records shown at confirmation time. Report how many were retained. */
+    public void deleteConfirmed(java.util.List<DownloadedSong> snapshot, java.util.function.IntConsumer completed) {
+        java.util.List<DownloadedSong> items = new java.util.ArrayList<>(snapshot);
+        executor.execute(() -> {
+            int kept = 0;
+            for (DownloadedSong item : items) {
+                if (!deleteConfirmedItem(item)) kept++;
+            }
+            int failures = kept;
+            ui.post(() -> completed.accept(failures));
+        });
+    }
+
+    boolean deleteConfirmedItem(DownloadedSong item) {
+        if (item == null || item.localPath == null || item.hash == null) return false;
+        synchronized (active) {
+            if (active.containsKey(item.hash) || !deleting.add(item.hash)) return false;
+        }
+        try {
+            DownloadedSong current = store.get(item.hash);
+            if (current == null || !item.localPath.equals(current.localPath)
+                    || item.sizeBytes != current.sizeBytes || item.downloadedAt != current.downloadedAt
+                    || !java.util.Objects.equals(item.contentSha256, current.contentSha256)
+                    || store.pending(item.hash) != null || store.sharedPath(item)) return false;
+            File file = new File(item.localPath);
+            File parent = file.getCanonicalFile().getParentFile();
+            if (parent == null || !parent.equals(file.getParentFile().getCanonicalFile())
+                    || !file.getName().equals(file.getCanonicalFile().getName()) || !ownsDirectory(parent)
+                    || !parent.isDirectory() || !parent.canRead()) return false;
+            if (file.exists()) {
+                if (item.contentSha256 == null || !verified(file, item) || !file.delete()) return false;
+            }
+            return !file.exists() && store.deleteMatching(item);
+        } catch (IOException | RuntimeException failure) {
+            return false;
+        } finally {
+            synchronized (active) { deleting.remove(item.hash); }
+        }
+    }
+
+    private boolean ownsDirectory(File parent) throws IOException {
+        if (parent.equals(downloadsDir().getCanonicalFile())) return true;
+        File old = context.getExternalFilesDir(Environment.DIRECTORY_MUSIC);
+        if (old != null && parent.equals(new File(old, "downloads").getCanonicalFile())) return true;
+        return parent.equals(new File(context.getFilesDir(), "music/downloads").getCanonicalFile());
+    }
+
+    /** Do not change files during launch. Only register completed items whose bytes still match. */
+    public void reconcilePublished() {
+        executor.execute(() -> {
+            java.util.List<String> keys;
+            try { keys = store.pendingIds(); } catch (RuntimeException unavailable) { return; }
+            for (String hash : keys) {
+                synchronized (active) {
+                    if (active.containsKey(hash) || !deleting.add(hash)) continue;
+                }
+                try { reconcile(hash, false); }
+                catch (IOException | RuntimeException unavailable) {
+                    // Retain the original intent for explicit retry after storage access returns.
+                } finally { synchronized (active) { deleting.remove(hash); } }
+            }
+        });
+    }
+
+    private static boolean verified(File file, DownloadedSong item) throws IOException {
+        if (!file.isFile() || !file.canRead() || file.length() != item.sizeBytes
+                || item.contentSha256 == null || !file.getName().equals(file.getCanonicalFile().getName())) return false;
+        long time = file.lastModified();
+        return item.contentSha256.equals(com.example.cleanrecovery.background.IntegrityVerifier.computeSha256(file))
+                && time == file.lastModified() && file.length() == item.sizeBytes;
+    }
+
+    /** A failed access check and a dangling link must never be interpreted as absence. */
+    private static boolean present(File file) throws IOException {
+        try {
+            StructStat info = Os.lstat(file.getAbsolutePath());
+            if (!OsConstants.S_ISREG(info.st_mode)) throw new IOException("Unexpected audio file type");
+            return true;
+        } catch (ErrnoException failure) {
+            if (failure.errno == OsConstants.ENOENT) return false;
+            throw new IOException("Cannot inspect audio file", failure);
+        }
+    }
+
+    private StructStat directoryStamp(File folder) throws IOException {
+        if (folder == null || !folder.isAbsolute() || !folder.equals(folder.getCanonicalFile())
+                || !folder.canRead() || !folder.canWrite() || !folder.canExecute()) {
+            throw new IOException("Cannot confirm the audio directory");
+        }
+        File root = context.getDataDir().getCanonicalFile();
+        if (!folder.getPath().startsWith(root.getPath() + File.separator)) {
+            root = Environment.getExternalStorageDirectory().getCanonicalFile();
+            if (!Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState(folder))
+                    || (folder.equals(downloadsDir()) && !StorageAccessController.hasStorageAccess(context))) {
+                throw new IOException("Cannot verify audio storage access");
+            }
+        }
+        try {
+            StructStat stat = Os.lstat(folder.getPath());
+            if (!OsConstants.S_ISDIR(stat.st_mode) || stat.st_dev != Os.stat(root.getPath()).st_dev) {
+                throw new IOException("Audio volume changed");
+            }
+            return stat;
+        } catch (ErrnoException failure) {
+            throw new IOException("Cannot verify the audio volume", failure);
+        }
+    }
+
+    /** An older registration may only be superseded when its original file is definitely absent. */
+    private boolean confirmedMissing(File file, File... others) throws IOException {
+        File folder = file.getParentFile();
+        StructStat before = directoryStamp(folder);
+        if (!ownsDirectory(folder)) return false;
+        for (int pass = 0; pass < 2; pass++) {
+            if (present(file)) return false;
+            for (File other : others) {
+                if (!folder.equals(other.getParentFile()) || present(other)) return false;
+            }
+        }
+        StructStat after = directoryStamp(folder);
+        return before.st_dev == after.st_dev && before.st_ino == after.st_ino;
+    }
+
+    DownloadedSong reconcile(String hash, boolean resume) throws IOException {
+        DownloadStore.Pending pending = store.pending(hash);
+        if (pending == null) return null;
+        DownloadedSong song = pending.song;
+        File target = new File(song.localPath);
+        File staged = new File(pending.staging);
+        File folder = target.getParentFile();
+        if (folder == null || !folder.equals(folder.getCanonicalFile()) || !ownsDirectory(folder)
+                || !folder.equals(staged.getParentFile()) || staged.equals(target)
+                || !staged.getName().startsWith(".music-") || !staged.getName().endsWith(".part")
+                || !target.equals(target.getCanonicalFile()) || !staged.equals(staged.getCanonicalFile())
+                || store.sharedPath(song)) throw new IOException("Cannot confirm the song destination");
+        DownloadedSong previous = store.get(hash);
+        if (!store.matchesSnapshot(pending, previous)) {
+            throw new IOException("Audio registration changed since publication began");
+        }
+        boolean hasStage = present(staged);
+        if (hasStage && !resume) return null;
+        if (!hasStage && !present(target)) {
+            if (!resume) return null;
+            if (!confirmedMissing(target, staged) || !store.releasePending(pending)) {
+                throw new IOException("Cannot confirm the missing publication");
+            }
+            return null;
+        }
+        // Same-path retries can leave a verified replacement beside an old database row
+        // after a crash between the atomic move and registration.
+        if (previous != null && (hasStage || !target.getPath().equals(previous.localPath))
+                && !confirmedMissing(new File(previous.localPath))) {
+            throw new IOException("An existing audio registration must be preserved");
+        }
+        if (hasStage) {
+            if (present(target) || !verified(staged, song)) throw new IOException("Saved audio changed");
+            checkDownload(staged, song.sizeBytes);
+            NewFileCommit.publish(staged, target, song.sizeBytes);
+        }
+        if (!verified(target, song)) throw new IOException("Cannot confirm the saved audio file");
+        checkDownload(target, song.sizeBytes);
+        store.finishPublish(pending, previous);
+        return song;
+    }
+
+    private String qualityLabel(String quality) {
+        if (QUALITY_STANDARD.equals(quality)) return context.getString(R.string.music_quality_hint_standard);
+        if (QUALITY_HIGH.equals(quality)) return context.getString(R.string.music_quality_hint_high);
+        if (QUALITY_LOSSLESS.equals(quality)) return context.getString(R.string.music_quality_hint_lossless);
+        return context.getString(R.string.core_publication_unknown_quality);
+    }
 
     // ---- Internal ---------------------------------------------------------
 
@@ -165,14 +323,43 @@ public class DownloadManager {
             flag = active.get(song.hash);
             if (flag == null) return; // shouldn't happen
         }
+        if (isCancelled(flag)) { finish(song, State.CANCELLED, listener, null); return; }
         notify(listener, song, State.RUNNING, 0, -1, null);
 
-        // 1. Resolve the download URL.
+        // Do not resolve or replace an existing recording, even at a different quality.
         String url;
+        File outFile;
+        DownloadedSong previous;
         try {
+            DownloadedSong recovered = reconcile(song.hash, true);
+            if (recovered != null) {
+                if (!quality.equals(recovered.quality)) {
+                    finish(song, State.FAILED, listener, context.getString(R.string.core_publication_previous_quality,
+                            qualityLabel(recovered.quality), qualityLabel(quality)));
+                    return;
+                }
+                synchronized (active) { active.remove(song.hash); }
+                notify(listener, song, State.COMPLETED, recovered.sizeBytes, recovered.sizeBytes, null);
+                return;
+            }
+            outFile = targetFile(song, quality);
+            previous = store.get(song.hash);
+            try {
+                if (present(outFile) || (previous != null && (present(new File(previous.localPath))
+                        || !confirmedMissing(new File(previous.localPath))))) {
+                    finish(song, State.FAILED, listener, context.getString(R.string.music_existing_file_kept));
+                    return;
+                }
+                if (!outFile.getParentFile().equals(NewFileCommit.requireWritableDirectory(outFile.getParentFile()))) {
+                    throw new IOException("Audio directory redirected");
+                }
+            } catch (IOException denied) {
+                finish(song, State.FAILED, listener, context.getString(R.string.core_music_save_directory));
+                return;
+            }
             url = dataSource.resolveDownloadUrl(song, quality);
         } catch (Exception e) {
-            finish(song, State.FAILED, listener, "URL resolution failed: " + e.getMessage());
+            finish(song, State.FAILED, listener, context.getString(R.string.music_download_failed));
             return;
         }
         if (isCancelled(flag)) { finish(song, State.CANCELLED, listener, null); return; }
@@ -185,8 +372,7 @@ public class DownloadManager {
         }
 
         // 2. Open the connection and stream to a temp file.
-        File outFile = targetFile(song, quality);
-        File tmp = new File(outFile.getAbsolutePath() + ".part");
+        File tmp = null;
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(url).openConnection();
@@ -195,11 +381,11 @@ public class DownloadManager {
             conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) KugouConcept/1.0");
             conn.connect();
             int code = conn.getResponseCode();
-            if (code < 200 || code >= 300) {
+            if (code != HttpURLConnection.HTTP_OK) {
                 finish(song, State.FAILED, listener, "Server returned HTTP " + code);
                 return;
             }
-            long total = conn.getContentLength(); // -1 if unknown
+            long total = conn.getContentLengthLong(); // -1 if unknown
             // Storage pre-check: ensure we have at least MIN_FREE_BYTES free after writing.
             long needed = (total > 0 ? total : 5L * 1024 * 1024) + MIN_FREE_BYTES;
             if (availableBytes() < needed) {
@@ -207,16 +393,15 @@ public class DownloadManager {
                 return;
             }
 
+            tmp = File.createTempFile(".music-", ".part", outFile.getParentFile());
             try (InputStream in = conn.getInputStream();
-                 OutputStream out = new FileOutputStream(tmp)) {
+                 FileOutputStream out = new FileOutputStream(tmp)) {
                 byte[] buf = new byte[BUFFER_SIZE];
                 long done = 0;
                 int n;
                 long lastReport = 0;
                 while ((n = in.read(buf)) != -1) {
                     if (isCancelled(flag)) {
-                        out.close();
-                        tmp.delete();
                         finish(song, State.CANCELLED, listener, null);
                         return;
                     }
@@ -225,40 +410,17 @@ public class DownloadManager {
                     long now = System.currentTimeMillis();
                     if (now - lastReport > 200) {
                         lastReport = now;
-                        final long dDone = done;
-                        final long dTotal = total;
-                        ui.post(() -> listener.onProgress(song, State.RUNNING, dDone, dTotal, null));
+                        notify(listener, song, State.RUNNING, done, total, null);
                     }
                 }
-                out.flush();
+                out.getFD().sync();
             }
 
-            // 3. Rename .part → final and record.
-            if (tmp.exists()) {
-                if (outFile.exists()) outFile.delete();
-                if (!tmp.renameTo(outFile)) {
-                    // Fallback: copy then delete.
-                    throw new IOException("rename failed");
-                }
-            }
-
-            // 4. 验证下载文件的音频格式（防止获取到加密的 KGM/KGG 文件）
-            // 技术原理：通过 API CDN 直链下载的文件应为标准 MP3/FLAC 格式（未加密）。
-            // 若检测到加密格式，说明 URL 指向了加密资源，需提示用户。
-            AudioFormatDetector.Result formatResult = AudioFormatDetector.detect(outFile);
-            if (formatResult.encrypted) {
-                outFile.delete();
-                finish(song, State.FAILED, listener,
-                        "Downloaded file is encrypted (" + formatResult.format.displayName
-                                + "). Cannot play without KuGou client.");
+            checkDownload(tmp, total);
+            if (isCancelled(flag)) {
+                finish(song, State.CANCELLED, listener, null);
                 return;
             }
-            if (formatResult.format == AudioFormatDetector.Format.UNKNOWN) {
-                Log.w(TAG, "Downloaded file format unknown: " + outFile.getAbsolutePath());
-            } else {
-                Log.d(TAG, "Downloaded file format: " + formatResult);
-            }
-
             DownloadedSong record = new DownloadedSong();
             record.hash = song.hash;
             record.title = song.title;
@@ -267,28 +429,54 @@ public class DownloadManager {
             record.duration = song.duration;
             record.quality = quality;
             record.localPath = outFile.getAbsolutePath();
-            record.sizeBytes = outFile.length();
+            record.sizeBytes = tmp.length();
             record.downloadedAt = System.currentTimeMillis();
             record.imgUrl = song.imgUrl;
-            store.upsert(record);
+            record.contentSha256 = com.example.cleanrecovery.background.IntegrityVerifier.computeSha256(tmp);
+            if (record.contentSha256 == null) throw new IOException("Cannot verify downloaded audio");
+            if (isCancelled(flag)) {
+                finish(song, State.CANCELLED, listener, null);
+                return;
+            }
+            if (previous != null && !confirmedMissing(new File(previous.localPath))) {
+                throw new IOException("Existing audio changed");
+            }
+            DownloadStore.Pending pending = store.beginPublish(record, tmp, previous);
+            File staging = tmp;
+            tmp = null; // Pending entry now owns it. A failure keeps the only verified copy.
+            NewFileCommit.publish(staging, outFile, record.sizeBytes);
+            if (!verified(outFile, record)) throw new IOException("Published audio does not match");
+            store.finishPublish(pending, previous);
 
+            synchronized (active) { if (active.get(song.hash) == flag) active.remove(song.hash); }
             notify(listener, song, State.COMPLETED, record.sizeBytes, record.sizeBytes, null);
         } catch (IOException e) {
-            tmp.delete();
             finish(song, State.FAILED, listener, "Download failed: " + e.getMessage());
         } catch (Exception e) {
-            tmp.delete();
             finish(song, State.FAILED, listener, "Download error: " + e.getMessage());
         } finally {
+            if (tmp != null && tmp.exists()) tmp.delete();
             if (conn != null) conn.disconnect();
-            synchronized (active) { active.remove(song.hash); }
+            synchronized (active) {
+                if (active.get(song.hash) == flag) active.remove(song.hash);
+            }
+        }
+    }
+
+    static void checkDownload(File file, long expectedBytes) throws IOException {
+        long length = file.length();
+        if (!file.isFile() || length <= 0 || (expectedBytes >= 0 && length != expectedBytes)) {
+            throw new IOException("Incomplete audio download");
+        }
+        if (!AudioFormatDetector.detect(file).playable) {
+            throw new IOException("Unsupported audio format");
         }
     }
 
     private File targetFile(SongInfo song, String quality) {
         String ext = QUALITY_LOSSLESS.equals(quality) ? "flac" : "mp3";
         String safeTitle = sanitize(song.title == null ? song.hash : song.title);
-        String name = safeTitle + "_" + song.hash.substring(0, Math.min(6, song.hash.length())) + "." + ext;
+        String name = safeTitle + "_" + sanitize(song.hash) + "." + ext;
         return new File(downloadsDir(), name);
     }
 

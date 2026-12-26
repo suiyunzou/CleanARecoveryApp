@@ -194,11 +194,12 @@ public final class DownloadActivity extends Activity implements DownloadManager.
     @Override
     public void onProgress(SongInfo s, DownloadManager.State state,
                            long downloadedBytes, long totalBytes, String message) {
-        if (song == null || s == null || !song.hash.equals(s.hash)) return;
+        if (isFinishing() || isDestroyed() || song == null || s == null || !song.hash.equals(s.hash)) return;
         switch (state) {
             case RUNNING:
                 if (totalBytes > 0) {
-                    int pct = (int) (downloadedBytes * 100 / totalBytes);
+                    progressBar.setIndeterminate(false);
+                    int pct = (int) Math.min(99, 100.0 * downloadedBytes / totalBytes);
                     progressBar.setProgress(pct);
                     progressText.setText(getString(R.string.music_download_progress_pct,
                             pct, formatBytes(downloadedBytes), formatBytes(totalBytes)));
@@ -334,14 +335,7 @@ public final class DownloadActivity extends Activity implements DownloadManager.
                 .setTitle(R.string.music_download_delete)
                 .setMessage(getString(R.string.music_download_delete_confirm, d.title))
                 .setPositiveButton(R.string.music_delete, (dlg, w) -> {
-                    // Delete the file then the DB record.
-                    if (d.localPath != null) {
-                        try { new File(d.localPath).delete(); } catch (Exception ignored) {}
-                    }
-                    app.downloads.delete(d.hash);
-                    refreshDownloaded();
-                    refreshStorage();
-                    GlassToast.makeText(this, R.string.music_download_deleted, GlassToast.LENGTH_SHORT).show();
+                    deleteSnapshot(java.util.Collections.singletonList(d), R.string.music_download_deleted);
                 })
                 .setNegativeButton(android.R.string.cancel, null)
                 .show();
@@ -352,22 +346,30 @@ public final class DownloadActivity extends Activity implements DownloadManager.
             GlassToast.makeText(this, R.string.music_download_empty, GlassToast.LENGTH_SHORT).show();
             return;
         }
+        List<DownloadedSong> snapshot = new ArrayList<>(downloadedItems);
         new android.app.AlertDialog.Builder(this)
                 .setTitle(R.string.music_download_clear_all)
                 .setMessage(R.string.music_download_clear_all_confirm)
-                .setPositiveButton(R.string.music_delete, (dlg, w) -> {
-                    for (DownloadedSong d : new ArrayList<>(downloadedItems)) {
-                        if (d.localPath != null) {
-                            try { new File(d.localPath).delete(); } catch (Exception ignored) {}
-                        }
-                        app.downloads.delete(d.hash);
-                    }
-                    refreshDownloaded();
-                    refreshStorage();
-                    GlassToast.makeText(this, R.string.music_download_cleared, GlassToast.LENGTH_SHORT).show();
-                })
+                .setPositiveButton(R.string.music_delete, (dlg, w) ->
+                        deleteSnapshot(snapshot, R.string.music_download_cleared))
                 .setNegativeButton(android.R.string.cancel, null)
                 .show();
+    }
+
+    private void deleteSnapshot(List<DownloadedSong> snapshot, int successMessage) {
+        app.downloads.deleteConfirmed(snapshot, failures -> {
+            if (isFinishing() || isDestroyed()) return;
+            refreshDownloaded();
+            refreshStorage();
+            if (song != null && !app.downloads.exists(song.hash)) {
+                showActionButtons(null);
+                resetButtons();
+                songStatus.setVisibility(View.GONE);
+            }
+            String result = failures == 0 ? getString(successMessage)
+                    : getString(R.string.core_music_kept_count, failures);
+            GlassToast.makeText(this, result, GlassToast.LENGTH_SHORT).show();
+        });
     }
 
     private static String formatBytes(long bytes) {

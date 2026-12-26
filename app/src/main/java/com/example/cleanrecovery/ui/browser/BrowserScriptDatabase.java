@@ -14,6 +14,10 @@ import java.util.UUID;
 /** Durable script source and configuration, separate from browser settings/cache. */
 public final class BrowserScriptDatabase extends SQLiteOpenHelper {
     private static BrowserScriptDatabase instance;
+    private long revision;
+
+    public synchronized long revision() { return revision; }
+
     public static synchronized BrowserScriptDatabase getInstance(Context context) {
         if (instance == null) instance = new BrowserScriptDatabase(context.getApplicationContext(), "via_scripts.db");
         return instance;
@@ -51,6 +55,7 @@ public final class BrowserScriptDatabase extends SQLiteOpenHelper {
                 else if (replaceExisting) db.update("scripts", values, "name=?", new String[]{name});
             }
             db.setTransactionSuccessful();
+            revision++;
         } finally { db.endTransaction(); }
         // Never remove the legacy source until the database transaction has committed.
         SharedPreferences.Editor cleanup = legacy.edit().remove("script_names");
@@ -86,7 +91,7 @@ public final class BrowserScriptDatabase extends SQLiteOpenHelper {
     public synchronized void set(String name, String column, String value) {
         ContentValues values = new ContentValues();
         if (value == null) values.putNull(column); else values.put(column, value);
-        getWritableDatabase().update("scripts", values, "name=?", new String[]{name});
+        if (getWritableDatabase().update("scripts", values, "name=?", new String[]{name}) > 0) revision++;
     }
     public synchronized void save(String name, String match, String code) {
         SQLiteDatabase db = getWritableDatabase();
@@ -100,6 +105,7 @@ public final class BrowserScriptDatabase extends SQLiteOpenHelper {
                 db.insertOrThrow("scripts", null, values);
             }
             db.setTransactionSuccessful();
+            revision++;
         } finally { db.endTransaction(); }
     }
     public synchronized void transferIdentity(String oldName, String newName) {
@@ -110,9 +116,12 @@ public final class BrowserScriptDatabase extends SQLiteOpenHelper {
             // The caller deletes the old row next; its GM values now belong to the new name.
             set(oldName, "script_id", "");
             db.setTransactionSuccessful();
+            revision++;
         } finally { db.endTransaction(); }
     }
-    public synchronized void remove(String name) { getWritableDatabase().delete("scripts", "name=?", new String[]{name}); }
+    public synchronized void remove(String name) {
+        if (getWritableDatabase().delete("scripts", "name=?", new String[]{name}) > 0) revision++;
+    }
 
     /** Keep the existing backup format readable by older versions. */
     public synchronized java.util.Map<String, Object> backupSettings() {

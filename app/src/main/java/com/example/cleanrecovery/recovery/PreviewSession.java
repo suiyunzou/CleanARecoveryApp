@@ -6,17 +6,23 @@ import java.util.List;
 public final class PreviewSession {
     private static List<RecoveryItem> items = new ArrayList<>();
     private static int index;
+    private static String id;
+
+    public static String id() { return id; }
+    public static boolean matches(String value) { return value != null && value.equals(id); }
 
     private PreviewSession() {
     }
 
     public static void setItems(List<RecoveryItem> visibleItems, int startIndex) {
+        id = java.util.UUID.randomUUID().toString();
         items = new ArrayList<>(visibleItems);
         index = Math.max(0, Math.min(startIndex, Math.max(0, items.size() - 1)));
     }
 
     public static void clear() {
         items = new ArrayList<>();
+        id = null;
         index = 0;
     }
 

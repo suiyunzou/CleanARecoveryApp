@@ -64,8 +64,14 @@ public final class AddressSuggestPopup {
         public final int kind;
         public final String title;
         public final String subtitle;
+        public final int tabId;
 
         public Row(int kind, String title, String subtitle) {
+            this(kind, title, subtitle, -1);
+        }
+
+        public Row(int kind, String title, String subtitle, int tabId) {
+            this.tabId = tabId;
             this.kind = kind;
             this.title = title == null ? "" : title;
             this.subtitle = subtitle == null ? "" : subtitle;
@@ -76,6 +82,9 @@ public final class AddressSuggestPopup {
     public interface Host {
         /** 组装本地建议行（主线程同步调用；按六开关过滤由宿主负责）。 */
         void buildLocalRows(String query, List<Row> out);
+
+        /** 仅限持久化数据，不可访问 View 或标签；由后台线程调用。 */
+        default void queryDatabase(String query, List<Row> out) {}
 
         /** 引擎在线联想请求端点；返回 null 表示该引擎不支持在线联想。 */
         String engineEndpoint(String query);
@@ -98,6 +107,11 @@ public final class AddressSuggestPopup {
     private final RowAdapter adapter = new RowAdapter();
     private View anchor;
     private String currentQuery = "";
+    private final java.util.concurrent.ThreadPoolExecutor databaseWorker =
+            new java.util.concurrent.ThreadPoolExecutor(1, 1, 10L, java.util.concurrent.TimeUnit.SECONDS,
+                    new java.util.concurrent.ArrayBlockingQueue<>(1),
+                    task -> new Thread(task, "browser-local-suggestions"),
+                    new java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy());
 
     public AddressSuggestPopup(Activity activity, Host host) {
         this.activity = activity;
@@ -140,8 +154,29 @@ public final class AddressSuggestPopup {
         } catch (Exception ignored) {
         }
         generation.incrementAndGet();
+        mainHandler.removeCallbacksAndMessages(null);
         if (!rows.isEmpty()) showOrUpdate();
         else if (popup.isShowing()) popup.dismiss();
+        if (!currentQuery.trim().isEmpty()) {
+            int request = generation.get();
+            String input = currentQuery;
+            mainHandler.postDelayed(() -> databaseWorker.execute(() -> {
+                if (generation.get() != request) return;
+                List<Row> local = new ArrayList<>();
+                try {
+                    host.queryDatabase(input, local);
+                } catch (android.database.SQLException error) {
+                    android.util.Log.w("BrowserSuggestions", "Local search unavailable");
+                    return;
+                }
+                if (local.isEmpty()) return;
+                mainHandler.post(() -> {
+                    if (generation.get() != request || !input.equals(currentQuery)) return;
+                    rows.addAll(0, local);
+                    showOrUpdate();
+                });
+            }), 55L);
+        }
         scheduleEngineFetch(currentQuery);
     }
 
@@ -151,13 +186,16 @@ public final class AddressSuggestPopup {
 
     public void dismiss() {
         generation.incrementAndGet();
+        mainHandler.removeCallbacksAndMessages(null);
+        currentQuery = "";
+        rows.clear();
         if (popup.isShowing()) popup.dismiss();
     }
 
     /** 宿主销毁时调用，阻断异步回填。 */
     public void destroy() {
         dismiss();
-        mainHandler.removeCallbacksAndMessages(null);
+        databaseWorker.shutdownNow();
     }
 
     private void showOrUpdate() {
@@ -181,17 +219,20 @@ public final class AddressSuggestPopup {
     }
 
     private void scheduleEngineFetch(final String query) {
-        final int gen = generation.incrementAndGet();
+        final int gen = generation.get();
         if (query.trim().isEmpty()) return;
-        mainHandler.postDelayed(() -> fetchEngine(query, gen), 220);
+        // A private keystroke must never be dispatched even if privacy is turned off during debounce.
+        String endpoint = host.engineEndpoint(query);
+        if (endpoint == null) return;
+        mainHandler.postDelayed(() -> fetchEngine(query, gen, endpoint), 220);
     }
 
-    private void fetchEngine(final String query, final int gen) {
-        if (gen != generation.get()) return;
-        final String endpoint = host.engineEndpoint(query);
-        if (endpoint == null) return;
+    private void fetchEngine(final String query, final int gen, final String endpoint) {
+        if (gen != generation.get() || !endpoint.equals(host.engineEndpoint(query))) return;
         new Thread(() -> {
-            String body = httpGet(endpoint);
+            if (gen != generation.get()) return;
+            String body = httpGet(endpoint, gen);
+            if (gen != generation.get()) return;
             List<String> words = null;
             if (body != null) {
                 try {
@@ -207,7 +248,8 @@ public final class AddressSuggestPopup {
                 fetched.add(new Row(KIND_SUGGEST, w.trim(), ""));
             }
             mainHandler.post(() -> {
-                if (gen != generation.get() || !query.equals(currentQuery)) return;
+                if (gen != generation.get() || !query.equals(currentQuery)
+                        || !endpoint.equals(host.engineEndpoint(query))) return;
                 // 替换旧联想行（固定行保留在前）
                 List<Row> kept = new ArrayList<>();
                 for (Row r : rows) if (r.kind != KIND_SUGGEST) kept.add(r);
@@ -219,7 +261,7 @@ public final class AddressSuggestPopup {
         }, "addr-suggest").start();
     }
 
-    private static String httpGet(String url) {
+    private String httpGet(String url, int gen) {
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new java.net.URL(url).openConnection();
@@ -228,6 +270,7 @@ public final class AddressSuggestPopup {
             conn.setRequestProperty("User-Agent",
                     "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36");
             conn.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
+            if (gen != generation.get()) return null;
             int code = conn.getResponseCode();
             if (code != 200) return null;
             InputStream in = conn.getInputStream();
@@ -236,7 +279,7 @@ public final class AddressSuggestPopup {
                     new InputStreamReader(in, StandardCharsets.UTF_8));
             char[] buf = new char[2048];
             int n;
-            while ((n = reader.read(buf)) > 0) sb.append(buf, 0, n);
+            while (gen == generation.get() && (n = reader.read(buf)) > 0) sb.append(buf, 0, n);
             reader.close();
             return sb.toString();
         } catch (Exception e) {

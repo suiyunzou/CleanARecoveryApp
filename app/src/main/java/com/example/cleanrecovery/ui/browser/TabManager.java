@@ -16,9 +16,14 @@ public final class TabManager {
     public static final class Page {
         public WebView webView;
         public android.os.Bundle savedState;
+        // Privacy belongs to the page, surviving eviction of its WebView and tag.
+        private boolean privateSearch;
         public int scrollX;
         public int scrollY;
         public long lastActiveMs;
+        public int forwardHistoryBudget = Integer.MAX_VALUE;
+        public void protectSearchPage() { privateSearch = true; }
+        public int pauseGeneration;
         public String title = "";
         public String url = "";
         public Object tag;
@@ -30,6 +35,8 @@ public final class TabManager {
 
     public static final class Tab {
         public final int id;
+        /** Never include download handoff pages in automatic history, suggestions or sessions. */
+        public boolean transientSession;
         public WebView webView;
         public String title = "";
         public String url = "";
@@ -86,6 +93,14 @@ public final class TabManager {
 
         public int pageIndex() { return pageIndex; }
 
+        public boolean privateSearch() {
+            return pageIndex >= 0 && pages.get(pageIndex).privateSearch;
+        }
+
+        public void protectSearchPage() {
+            if (pageIndex >= 0) pages.get(pageIndex).privateSearch = true;
+        }
+
         public void restoreCurrentView(WebView view) {
             webView = view;
             pages.get(pageIndex).webView = view;
@@ -139,49 +154,58 @@ public final class TabManager {
     }
 
     private final List<Tab> tabs = new ArrayList<>();
-    private int currentIndex = -1;
+    private int selectedId = -1;
     private int nextId = 1;
 
     public Tab add(Tab tab) {
+        if (tab == null || find(tab.id) != null) throw new IllegalArgumentException("Duplicate tab");
+        nextId = Math.max(nextId, tab.id + 1);
         tabs.add(tab);
-        currentIndex = tabs.size() - 1;
+        selectedId = tab.id;
         return tab;
     }
 
-    public Tab newTab(WebView webView) {
-        Tab t = new Tab(nextId++, webView);
-        tabs.add(t);
-        currentIndex = tabs.size() - 1;
-        return t;
+    public Tab newTab(WebView webView) { return newTab(webView, true); }
+
+    public Tab newTab(WebView webView, boolean select) {
+        Tab tab = new Tab(nextId++, webView);
+        tabs.add(tab);
+        if (select || selectedId < 0) selectedId = tab.id;
+        return tab;
     }
 
-    public Tab current() {
-        if (currentIndex < 0 || currentIndex >= tabs.size()) return null;
-        return tabs.get(currentIndex);
+    public Tab find(int id) {
+        for (Tab tab : tabs) if (tab.id == id) return tab;
+        return null;
     }
 
-    public int currentIndex() { return currentIndex; }
+    public Tab current() { return find(selectedId); }
+
+    public int currentIndex() { return tabs.indexOf(current()); }
 
     public int size() { return tabs.size(); }
 
-    public List<Tab> all() { return tabs; }
+    public List<Tab> all() { return java.util.Collections.unmodifiableList(tabs); }
 
     public int indexOf(Tab tab) { return tabs.indexOf(tab); }
 
     public void select(int index) {
-        if (index >= 0 && index < tabs.size()) currentIndex = index;
+        if (index >= 0 && index < tabs.size()) selectedId = tabs.get(index).id;
     }
 
-    /** 关闭指定标签，返回新的当前标签（可能为 null）。 */
+    public boolean select(Tab tab) {
+        if (tab == null || find(tab.id) != tab) return false;
+        selectedId = tab.id;
+        return true;
+    }
+
+    /** 保留前台 ID，只有关闭选中标签时才选择相邻页面。 */
     public Tab close(int index) {
-        if (index < 0 || index >= tabs.size()) return null;
-        tabs.remove(index);
-        if (tabs.isEmpty()) {
-            currentIndex = -1;
-            return null;
+        if (index < 0 || index >= tabs.size()) return current();
+        Tab removed = tabs.remove(index);
+        if (removed.id == selectedId) {
+            selectedId = tabs.isEmpty() ? -1 : tabs.get(Math.min(index, tabs.size() - 1)).id;
         }
-        if (currentIndex >= tabs.size()) currentIndex = tabs.size() - 1;
-        else if (currentIndex > index) currentIndex--;
-        return tabs.get(currentIndex);
+        return current();
     }
 }

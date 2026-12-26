@@ -13,14 +13,16 @@ import static org.junit.Assert.*;
 
 /** Explicit real-network checks. Never treated as offline unit-test coverage. */
 public class YtDlpEngineDeviceTest {
-    private final Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+    private final Context context = new YtDlpFixtureContext();
 
     @Test public void bundledRuntimeStarts() throws Exception {
         YtDlpEngine.init(context);
         YoutubeDLRequest request = new YoutubeDLRequest(java.util.Collections.emptyList());
         request.addOption("--version");
         String version = YoutubeDL.getInstance().execute(request, "runtime-check", null).getOut().trim();
-        assertTrue(version, version.matches(".*\\d{4}\\.\\d{2}\\.\\d{2}.*"));
+        assertTrue("Missing runtime version", version.matches("\\d{4}\\.\\d{2}\\.\\d{2}(?:\\.\\d+)?"));
+        assertTrue("Older than the packaged release", version.compareTo(YtDlpEngine.BUNDLED_VERSION) >= 0);
+        android.util.Log.i("PublicEngineVersion", "version=" + version);
     }
     @Test public void douyinWatermarkFreeSourceDownloadsAndDecodes() throws Exception {
         watermarkSource("https://www.douyin.com/video/6982497745948921092", "douyin", true);

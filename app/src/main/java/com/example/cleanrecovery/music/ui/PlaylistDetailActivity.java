@@ -3,8 +3,6 @@ package com.example.cleanrecovery.music.ui;
 import android.app.Activity;
 import android.app.Dialog;
 import android.content.Intent;
-import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
 import android.graphics.drawable.ColorDrawable;
 import android.os.Bundle;
 import android.text.Editable;
@@ -41,8 +39,6 @@ import com.example.cleanrecovery.music.player.MusicPlayer;
 import com.example.cleanrecovery.ui.widget.SystemUiHelper;
 
 import java.io.File;
-import java.io.InputStream;
-import java.net.URL;
 import java.text.Collator;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -65,6 +61,7 @@ public final class PlaylistDetailActivity extends Activity implements MusicPlaye
     private RecyclerView list;
     private TextView emptyView;
     private android.widget.ImageView coverView;
+    private final MusicCoverLoader.Target headerArtwork = new MusicCoverLoader.Target();
     private TextView headerTitleView;
     private TextView ownerView;
     private TextView countView;
@@ -86,6 +83,7 @@ public final class PlaylistDetailActivity extends Activity implements MusicPlaye
     private View miniTonearm;
     private View miniSourcePill;
     private final MiniTurntable turntable = new MiniTurntable();
+    private final MusicCoverLoader.Target miniArtwork = new MusicCoverLoader.Target();
     private TextView miniIcon;
     private ImageView miniCover;
     private ImageView miniPlayIcon;
@@ -145,6 +143,9 @@ public final class PlaylistDetailActivity extends Activity implements MusicPlaye
     @Override
     protected void onDestroy() {
         app.player.removeCallback(this);
+        miniArtwork.clear(miniCover);
+        headerArtwork.clear(coverView);
+        if (list != null) list.setAdapter(null);
         super.onDestroy();
     }
 
@@ -299,7 +300,10 @@ public final class PlaylistDetailActivity extends Activity implements MusicPlaye
                 && !remotePlaylist.coverUrl.isEmpty()) {
             coverView.setBackgroundResource(R.drawable.bg_playlist_cover);
             loadRemoteCover(coverView, remotePlaylist.coverUrl);
-        } else if ("Favorites".equals(playlistName)) {
+            return;
+        }
+        headerArtwork.clear(coverView);
+        if ("Favorites".equals(playlistName)) {
             // 我喜欢：粉色爱心占位封面（参考原型）
             coverView.setImageDrawable(null);
             coverView.setBackgroundResource(R.drawable.bg_playlist_cover_favorite);
@@ -309,21 +313,10 @@ public final class PlaylistDetailActivity extends Activity implements MusicPlaye
         }
     }
 
-    private void loadRemoteCover(android.widget.ImageView view, String url) {
-        if (url.equals(view.getTag())) return; // 已在加载/已加载
-        view.setTag(url);
-        Executors.newSingleThreadExecutor().execute(() -> {
-            Bitmap bitmap = null;
-            try (InputStream input = new URL(url).openStream()) {
-                bitmap = BitmapFactory.decodeStream(input);
-            } catch (Exception ignored) {
-            }
-            if (bitmap == null) return;
-            final Bitmap loaded = bitmap;
-            view.post(() -> {
-                if (url.equals(view.getTag())) view.setImageBitmap(loaded);
-            });
-        });
+    private void loadRemoteCover(ImageView view, String url) {
+        if (headerArtwork.matches(view, remotePlaylist, url)) return;
+        headerArtwork.clear(view);
+        headerArtwork.bind(view, remotePlaylist, url, 88, false, view::setImageBitmap);
     }
 
     private void sharePlaylist() {
@@ -1449,8 +1442,12 @@ public final class PlaylistDetailActivity extends Activity implements MusicPlaye
 
     private void startBatchDownload(List<SongInfo> songs, String quality) {
         List<SongInfo> toDownload = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
         for (SongInfo song : songs) {
-            if (song.hash != null && !app.downloads.exists(song.hash) && !app.downloads.isDownloading(song.hash)) {
+            if (song == null || song.hash == null) continue;
+            String hash = song.hash.trim();
+            if (hash.isEmpty() || !seen.add(hash.toUpperCase(Locale.ROOT))) continue;
+            if (!app.downloads.exists(song.hash) && !app.downloads.isDownloading(song.hash)) {
                 toDownload.add(song);
             }
         }
@@ -1599,35 +1596,25 @@ public final class PlaylistDetailActivity extends Activity implements MusicPlaye
     }
 
     private void updateMiniArtwork(SongInfo song) {
-        showMiniTextIcon(song);
         if (song == null || hasText(song.localPath) || !hasText(song.imgUrl)) {
+            showMiniTextIcon(song);
             return;
         }
-        String url = song.imgUrl;
-        miniCover.setTag(url);
-        Executors.newSingleThreadExecutor().execute(() -> {
-            try (InputStream input = new URL(url).openStream()) {
-                Bitmap bitmap = BitmapFactory.decodeStream(input);
-                runOnUiThread(() -> {
-                    SongInfo current = app.player.currentSong();
-                    if (bitmap != null
-                            && current == song
-                            && url.equals(miniCover.getTag())) {
-                        miniCover.setImageBitmap(bitmap);
-                        miniCover.setVisibility(View.VISIBLE);
-                        miniIcon.setVisibility(View.GONE);
-                    }
-                });
-            } catch (Exception ignored) {
+        if (miniArtwork.matches(miniCover, song, song.imgUrl)) return;
+        showMiniTextIcon(song);
+        miniArtwork.bind(miniCover, song, song.imgUrl, 56, false, bitmap -> {
+            if (app.player.currentSong() == song) {
+                miniCover.setImageBitmap(bitmap);
+                miniCover.setVisibility(View.VISIBLE);
+                miniIcon.setVisibility(View.GONE);
             }
         });
     }
 
     private void showMiniTextIcon(SongInfo song) {
+        miniArtwork.clear(miniCover);
         if (miniCover != null) {
-            miniCover.setTag(null);
             miniCover.setVisibility(View.GONE);
-            miniCover.setImageDrawable(null);
         }
         if (miniIcon == null) return;
         String title = song == null ? "" : song.title;
@@ -1652,10 +1639,6 @@ public final class PlaylistDetailActivity extends Activity implements MusicPlaye
     }
 
     private static class PlaylistSongAdapter extends RecyclerView.Adapter<PlaylistSongAdapter.VH> {
-        /** 行封面缩略图内存缓存（url → bitmap）。 */
-        private static final android.util.LruCache<String, Bitmap> COVER_CACHE =
-                new android.util.LruCache<>(64);
-
         private final List<SongInfo> items;
         private final Set<String> selectedKeys;
         private final OnSongClick clickListener;
@@ -1731,7 +1714,7 @@ public final class PlaylistDetailActivity extends Activity implements MusicPlaye
                 }
                 return false;
             });
-            loadRowCover(holder.cover, song);
+            loadRowCover(holder, song);
         }
 
         /** 云歌单歌曲常是“歌手 - 歌名.mp3”整体串，展示时拆成 歌名 + 歌手 两行。 */
@@ -1763,38 +1746,22 @@ public final class PlaylistDetailActivity extends Activity implements MusicPlaye
         }
 
         /** 行封面：有 imgUrl 异步加载缩略图，无图保持 ♪ 占位。 */
-        private static void loadRowCover(ImageView view, SongInfo song) {
-            String url = song.imgUrl == null ? "" : song.imgUrl;
-            if (url.isEmpty()) {
-                view.setVisibility(View.GONE);
-                return;
-            }
-            Bitmap cached = COVER_CACHE.get(url);
-            if (cached != null) {
-                view.setImageBitmap(cached);
-                view.setVisibility(View.VISIBLE);
-                return;
-            }
-            view.setTag(url);
+        private static void loadRowCover(VH holder, SongInfo song) {
+            ImageView view = holder.cover;
+            String url = song.imgUrl;
+            if (holder.artwork.matches(view, song, url)) return;
+            holder.artwork.clear(view);
             view.setVisibility(View.GONE);
-            Executors.newSingleThreadExecutor().execute(() -> {
-                Bitmap bitmap = null;
-                try (InputStream input = new URL(url).openStream()) {
-                    BitmapFactory.Options options = new BitmapFactory.Options();
-                    options.inSampleSize = 2;
-                    bitmap = BitmapFactory.decodeStream(input, null, options);
-                } catch (Exception ignored) {
-                }
-                if (bitmap == null) return;
-                final Bitmap loaded = bitmap;
-                COVER_CACHE.put(url, loaded);
-                view.post(() -> {
-                    if (url.equals(view.getTag())) {
-                        view.setImageBitmap(loaded);
-                        view.setVisibility(View.VISIBLE);
-                    }
-                });
+            if (url == null || url.isEmpty()) return;
+            holder.artwork.bind(view, song, url, 44, true, bitmap -> {
+                view.setImageBitmap(bitmap);
+                view.setVisibility(View.VISIBLE);
             });
+        }
+
+        @Override public void onViewRecycled(@NonNull VH holder) {
+            holder.artwork.clear(holder.cover);
+            super.onViewRecycled(holder);
         }
 
         @Override
@@ -1821,6 +1788,7 @@ public final class PlaylistDetailActivity extends Activity implements MusicPlaye
             final TextView vipBadge;
             final TextView icon;
             final ImageView cover;
+            final MusicCoverLoader.Target artwork = new MusicCoverLoader.Target();
             final ImageButton playButton;
             final ImageButton moreButton;
             final ImageButton dragHandle;

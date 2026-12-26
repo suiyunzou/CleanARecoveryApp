@@ -55,6 +55,7 @@ public final class MusicApp {
         playlists = new PlaylistStore(ctx);
         downloadStore = new DownloadStore(ctx);
         downloads = new DownloadManager(ctx, dataSource, downloadStore);
+        downloads.reconcilePublished();
         player = MusicPlayer.get();
         player.restoreLastSession(context); // 恢复上次播放会话（暂停态，迷你条可见上次歌曲）
         updateDataSourceAuth();
@@ -63,7 +64,9 @@ public final class MusicApp {
             String url = null;
             Exception failure = null;
             try {
-                url = dataSource.resolvePlayUrl(song);
+                String preferred = context.getSharedPreferences("music_player_prefs", Context.MODE_PRIVATE)
+                        .getString("play_quality", DownloadManager.QUALITY_STANDARD);
+                url = dataSource.resolvePlayUrl(song, preferred);
             } catch (Exception e) {
                 failure = e;
             }
@@ -119,18 +122,24 @@ public final class MusicApp {
 
     /** Push the current auth context (token/userid/mid/dfid) into the data source
      *  so VIP songs can be resolved via the concept gateway. */
-    private void updateDataSourceAuth() {
+    private synchronized void updateDataSourceAuth() {
         try {
-            if (!auth.isLoggedIn()) return;
+            if (!auth.isLoggedIn()) {
+                dataSource.setAuthContext(null);
+                return;
+            }
             String token = auth.getToken();
             String userid = auth.getUserId();
             String mid = com.example.cleanrecovery.music.security.DeviceFingerprint.getMid(context);
             String dfid = auth.getDfid();
-            if (token == null || token.isEmpty() || userid == null || userid.isEmpty()) return;
+            if (token == null || token.isEmpty() || userid == null || userid.isEmpty()) {
+                dataSource.setAuthContext(null);
+                return;
+            }
             dataSource.setAuthContext(new KugouDataSource.AuthContext(token, userid, mid, dfid));
-            android.util.Log.d("MusicApp", "dataSource auth updated: userid=" + userid);
         } catch (Exception e) {
-            android.util.Log.w("MusicApp", "updateDataSourceAuth failed", e);
+            dataSource.setAuthContext(null);
+            android.util.Log.w("MusicApp", "Could not refresh the data source account");
         }
     }
 

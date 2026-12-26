@@ -12,18 +12,10 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.os.Bundle;
-import android.view.View;
 import android.widget.TextView;
 import com.example.cleanrecovery.ui.widget.GlassToast;
 
-
-import com.example.cleanrecovery.music.ui.MusicHomeActivity;
-
-
-/**
- * 设置页（原型 A5）：扫描 / 恢复 / 工具 / 关于 四组。
- * 偏好存储在 SharedPreferences("ui_settings")，供 MainActivity 读取。
- */
+/** 全局启动和恢复偏好、趣味性实验及应用信息。 */
 public final class AboutActivity extends Activity {
     public static final String PREFS_NAME = "ui_settings";
     public static final String KEY_DEFAULT_DEEP = "default_scan_deep";
@@ -40,13 +32,12 @@ public final class AboutActivity extends Activity {
         super.onCreate(savedInstanceState);
         SystemUiHelper.apply(this);
         setContentView(R.layout.activity_about);
+        AppStartup.bindNavigation(this);
+        getWindow().setStatusBarColor(getColor(R.color.core_bg));
         findViewById(R.id.settings_experimental_row).setOnClickListener(v -> startActivity(
                 new Intent(this, com.example.cleanrecovery.experimental.ExperimentalLabActivity.class)));
         findViewById(R.id.settings_about_row).setOnClickListener(v -> startActivity(new Intent(this, AppAboutActivity.class)));
-        com.example.cleanrecovery.ui.widget.AppBottomNavBinder.bind(this,
-                com.example.cleanrecovery.ui.widget.AppBottomNavBinder.Tab.SETTINGS);
         prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-
 
         String version = "0.1.0";
         try {
@@ -83,21 +74,13 @@ public final class AboutActivity extends Activity {
         findViewById(R.id.settings_keep_names).setOnClickListener(v -> keepNamesSwitch.toggle());
         findViewById(R.id.settings_output_dir).setOnClickListener(v -> copyOutputPath());
 
-        // 启动后显示：设置开屏内容（音乐/在线观影/全网下载），冷启动生效
-        refreshStartupValue();
         findViewById(R.id.settings_startup_row).setOnClickListener(v -> showStartupPicker());
+    }
 
-        View openMusic = findViewById(R.id.about_music_card);
-        openMusic.setOnClickListener(view ->
-                startActivity(new Intent(AboutActivity.this, MusicHomeActivity.class)));
-        View openOnlineMovie = findViewById(R.id.about_online_movie_card);
-        openOnlineMovie.setOnClickListener(view ->
-                startActivity(new Intent(AboutActivity.this, BrowserActivity.class)));
-        View openDownload = findViewById(R.id.about_universal_download_card);
-        openDownload.setOnClickListener(view ->
-                startActivity(new Intent(AboutActivity.this, UniversalDownloadActivity.class)));
-
-
+    @Override
+    protected void onResume() {
+        super.onResume();
+        refreshStartupValue();
     }
 
     private void refreshValues() {

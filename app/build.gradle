@@ -33,7 +33,9 @@ android {
 
     buildTypes {
         release {
-            minifyEnabled false
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
             signingConfig signingConfigs.release
         }
     }
@@ -63,23 +65,34 @@ android {
         }
     }
 
-    // Mihomo 以内置 Android 可执行内核运行。必须解压 jniLibs，ProcessBuilder
-    // 才能从 applicationInfo.nativeLibraryDir 启动对应 ABI 的 libmihomo.so。
+    androidResources {
+        // ProgressScanView draws its own progress. Keep the old unused sprite sheet
+        // in the source tree for comparison, outside the delivery package.
+        if (!providers.gradleProperty("includeScanSprite").getOrElse("false").toBoolean()) {
+            ignoreAssetsPatterns.add("particle_sequence.png")
+        }
+    }
+
+    // yt-dlp launches the packaged Python and FFmpeg executables from nativeLibraryDir.
     packagingOptions {
         jniLibs {
             useLegacyPackaging true
-            keepDebugSymbols += ["**/libmihomo.so"]
+            // The old Java bridge has no JNI implementation. The video engine uses
+            // compact local FFmpeg executables. Recovery reads tracks through Android.
+            if (!providers.gradleProperty("includeLegacyAv").getOrElse("false").toBoolean()) {
+                excludes += ["**/libavutil.so", "**/libavcodec.so", "**/libavformat.so"]
+            }
         }
     }
 }
+
+apply from: "src/mediaTools/runtime.gradle"
 
 dependencies {
     implementation "com.google.mlkit:face-detection:16.1.7"
     implementation "androidx.camera:camera-camera2:1.4.2"
     implementation "androidx.camera:camera-lifecycle:1.4.2"
     implementation "androidx.camera:camera-view:1.4.2"
-    implementation "io.github.junkfood02.youtubedl-android:library:0.18.1"
-    implementation "io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1"
     implementation "androidx.core:core:1.13.1"
     implementation "androidx.appcompat:appcompat:1.6.1"
     implementation "androidx.recyclerview:recyclerview:1.3.2"
@@ -89,8 +102,7 @@ dependencies {
     implementation "androidx.media:media:1.7.0"
     implementation "com.google.android.material:material:1.11.0"
     implementation "com.google.code.gson:gson:2.10.1"
-    // androidx.webkit: 提供 ProxyController.setProxyOverride，用于把 WebView 流量路由到本地 SS 代理。
-    // 仅此一处新增依赖，不升级既有 androidx/material/gson 版本。
+    // WebView feature detection, document scripts and message listeners.
     implementation "androidx.webkit:webkit:1.10.0"
     implementation "androidx.browser:browser:1.8.0"
     implementation "com.journeyapps:zxing-android-embedded:4.3.0"

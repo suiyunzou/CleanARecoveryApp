@@ -158,7 +158,7 @@ public final class SimulatedExperimentHarness {
 
     private void run008cJpegCarver(List<GroundTruthEntry> groundTruth) throws IOException {
         String id = "008c-jpeg-blob-carver";
-        byte[] blob = FakeCorpus.multiJpegBlob();
+        byte[] blob = com.example.cleanrecovery.experiment.jpeg.JpegFixture.pair();
         JpegBlobCarver carver = new JpegBlobCarver();
 
         List<RecoveryCandidate> structured = carver.carveBytes("synthetic-blob.bin", blob, null);
@@ -390,7 +390,7 @@ public final class SimulatedExperimentHarness {
     }
 
     private static void writeMultiJpegBlob(File file) throws IOException {
-        byte[] blob = FakeCorpus.multiJpegBlob();
+        byte[] blob = com.example.cleanrecovery.experiment.jpeg.JpegFixture.pair();
         try (FileOutputStream output = new FileOutputStream(file)) {
             output.write(blob);
         }

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="core_overlay_title">桌面歌词</string>
+    <string name="core_overlay_explain">允许在其他应用上层显示，离开播放器后也能看歌词。暂不开启不影响听歌。</string>
+    <string name="core_overlay_on">已允许显示桌面歌词</string>
+    <string name="core_overlay_off">尚未允许悬浮显示</string>
+    <string name="core_overlay_manual">请在系统设置中手动开启“显示在其他应用的上层”。</string>
+    <string name="core_overlay_wait">等待系统设置</string>
+    <string name="core_overlay_skip">暂不开启</string>
+    <string name="core_overlay_request">前往设置</string>
+    <string name="core_overlay_done">完成</string>
+</resources>

@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="CoreDrawerIcon" parent="CoreToolbarIcon">
+        <item name="android:src">@drawable/core_ic_menu</item>
+        <item name="android:importantForAccessibility">yes</item>
+        <item name="android:contentDescription">@string/core_nav_open</item>
+        <item name="android:padding">12dp</item>
+    </style>
+    <style name="CoreDrawerWindow" parent="@android:style/Theme.Material.Light.Dialog.NoActionBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowIsFloating">true</item>
+        <item name="android:backgroundDimEnabled">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+    </style>
+    <style name="CoreDrawerAnimation">
+        <item name="android:windowEnterAnimation">@anim/core_drawer_in</item>
+        <item name="android:windowExitAnimation">@anim/core_drawer_out</item>
+    </style>
+    <style name="CoreDrawerItem">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:minHeight">56dp</item>
+        <item name="android:gravity">center_vertical</item>
+        <item name="android:paddingStart">14dp</item>
+        <item name="android:paddingEnd">14dp</item>
+        <item name="android:paddingVertical">8dp</item>
+        <item name="android:textSize">17sp</item>
+        <item name="android:drawablePadding">16dp</item>
+        <item name="android:textColor">@color/core_text</item>
+        <item name="android:background">@drawable/core_drawer_item</item>
+        <item name="android:focusable">true</item>
+    </style>
+</resources>

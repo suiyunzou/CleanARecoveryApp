@@ -25,7 +25,6 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.lang.reflect.Field;
 import java.net.InetAddress;
-import java.net.Proxy;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -59,7 +58,6 @@ public class BrowserDownloadRestoreTest {
                                 && task.status != DownloadQueueManager.DownloadTask.TaskStatus.RUNNING);
             }
         }
-        assertEquals("This local HTTP fixture must not change an active user's proxy", Proxy.NO_PROXY, BrowserScriptHttp.currentProxy());
 
         SharedPreferences storage = context.getSharedPreferences("via_browser_prefs", 0);
         Map<String, Object> original = snapshot(storage);

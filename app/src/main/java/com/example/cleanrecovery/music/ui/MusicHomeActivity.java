@@ -2,8 +2,6 @@ package com.example.cleanrecovery.music.ui;
 
 import android.app.Activity;
 import android.content.Intent;
-import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -27,8 +25,6 @@ import com.example.cleanrecovery.music.data.SongInfo;
 import com.example.cleanrecovery.music.player.MusicPlayer;
 
 import java.io.File;
-import java.io.InputStream;
-import java.net.URL;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Executors;
@@ -49,6 +45,7 @@ public final class MusicHomeActivity extends Activity implements MusicPlayer.Cal
     private View miniTonearm;
     private View miniSourcePill;
     private final MiniTurntable turntable = new MiniTurntable();
+    private final MusicCoverLoader.Target miniArtwork = new MusicCoverLoader.Target();
     // 保存当前推荐歌曲列表，用于点击时构建播放队列
     private List<SongInfo> recommendationSongs = new java.util.ArrayList<>();
 
@@ -57,13 +54,13 @@ public final class MusicHomeActivity extends Activity implements MusicPlayer.Cal
         super.onCreate(savedInstanceState);
         SystemUiHelper.apply(this);
         setContentView(R.layout.activity_music_home);
+        com.example.cleanrecovery.ui.activity.AppStartup.bindNavigation(this);
 
         app = MusicApp.init(this);
         app.player.addCallback(this);
 
         bindViews();
         loadRecommendations();
-        loadPlaylists();
         // 云歌单加载由 onResume 触发，避免 onCreate+onResume 连发两次网络请求
     }
 
@@ -79,6 +76,8 @@ public final class MusicHomeActivity extends Activity implements MusicPlayer.Cal
     @Override
     protected void onDestroy() {
         app.player.removeCallback(this);
+        miniArtwork.clear(miniCover);
+        if (recList != null) recList.setAdapter(null);
         super.onDestroy();
     }
 
@@ -91,7 +90,6 @@ public final class MusicHomeActivity extends Activity implements MusicPlayer.Cal
 
         recList.setLayoutManager(new LinearLayoutManager(this));
 
-        findViewById(R.id.music_back_button).setOnClickListener(v -> finish());
         findViewById(R.id.music_search_bar).setOnClickListener(v ->
                 startActivity(new Intent(this, MusicSearchActivity.class)));
         bindSectionChips();
@@ -365,10 +363,8 @@ public final class MusicHomeActivity extends Activity implements MusicPlayer.Cal
         for (int i = 0; i < chips.length; i++) {
             TextView chip = findViewById(chips[i]);
             boolean active = i == index;
-            chip.setBackgroundResource(active
-                    ? R.drawable.bg_chip_active : R.drawable.bg_chip_inactive);
-            chip.setTextColor(getResources().getColor(active
-                    ? R.color.text_on_primary : R.color.text_secondary, getTheme()));
+            chip.setSelected(active);
+            chip.setTextColor(getColor(active ? R.color.text_primary : R.color.text_secondary));
             chip.setTypeface(null, active ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
         }
         setSectionVisible(R.id.music_sec_rec, R.id.music_home_rec_list, index == 0);
@@ -388,7 +384,7 @@ public final class MusicHomeActivity extends Activity implements MusicPlayer.Cal
     }
 
     private void updateMiniPlayer() {
-        // 常驻底部：首次调用时 inflate 布局并绑定事件
+        // 首页播放卡片复用原黑胶条，首次显示时绑定事件。
         if (miniTitle == null) {
             LayoutInflater.from(this).inflate(R.layout.bar_mini_player, (ViewGroup) miniPlayer, true);
             miniTitle = miniPlayer.findViewById(R.id.mini_player_title);
@@ -457,7 +453,7 @@ public final class MusicHomeActivity extends Activity implements MusicPlayer.Cal
             miniNext.setAlpha(1f);
         } else {
             // 空闲状态：显示默认图标，禁用上一首/下一首
-            miniTitle.setText("");
+            miniTitle.setText(R.string.core_music_idle);
             miniArtist.setText("");
             showMiniTextIcon(null);
             if (miniSourcePill != null) miniSourcePill.setVisibility(View.GONE);
@@ -480,35 +476,25 @@ public final class MusicHomeActivity extends Activity implements MusicPlayer.Cal
     }
 
     private void updateMiniArtwork(SongInfo song) {
-        showMiniTextIcon(song);
         if (song == null || hasText(song.localPath) || !hasText(song.imgUrl)) {
+            showMiniTextIcon(song);
             return;
         }
-        String url = song.imgUrl;
-        miniCover.setTag(url);
-        Executors.newSingleThreadExecutor().execute(() -> {
-            try (InputStream input = new URL(url).openStream()) {
-                Bitmap bitmap = BitmapFactory.decodeStream(input);
-                runOnUiThread(() -> {
-                    SongInfo current = app.player.currentSong();
-                    if (bitmap != null
-                            && current == song
-                            && url.equals(miniCover.getTag())) {
-                        miniCover.setImageBitmap(bitmap);
-                        miniCover.setVisibility(View.VISIBLE);
-                        miniIcon.setVisibility(View.GONE);
-                    }
-                });
-            } catch (Exception ignored) {
+        if (miniArtwork.matches(miniCover, song, song.imgUrl)) return;
+        showMiniTextIcon(song);
+        miniArtwork.bind(miniCover, song, song.imgUrl, 56, false, bitmap -> {
+            if (app.player.currentSong() == song) {
+                miniCover.setImageBitmap(bitmap);
+                miniCover.setVisibility(View.VISIBLE);
+                miniIcon.setVisibility(View.GONE);
             }
         });
     }
 
     private void showMiniTextIcon(SongInfo song) {
+        miniArtwork.clear(miniCover);
         if (miniCover != null) {
-            miniCover.setTag(null);
             miniCover.setVisibility(View.GONE);
-            miniCover.setImageDrawable(null);
         }
         if (miniIcon == null) return;
         String title = song == null ? "" : song.title;
@@ -657,38 +643,28 @@ public final class MusicHomeActivity extends Activity implements MusicPlayer.Cal
 
         /** 行封面：有 imgUrl 时异步加载，失败/无图回退首字母占位（tag 防复用错位）。 */
         private void bindCover(VH h, SongInfo s) {
-            android.widget.ImageView cover = h.cover;
+            ImageView cover = h.cover;
             if (cover == null) return;
             String url = s == null ? null : s.imgUrl;
-            if (url == null || url.isEmpty()) {
-                cover.setTag(null);
-                cover.setVisibility(View.GONE);
-                h.icon.setVisibility(View.VISIBLE);
-                return;
-            }
-            cover.setTag(url);
-            java.util.concurrent.Executors.newSingleThreadExecutor().execute(() -> {
-                android.graphics.Bitmap bmp = null;
-                try (java.io.InputStream in = new java.net.URL(url).openStream()) {
-                    bmp = android.graphics.BitmapFactory.decodeStream(in);
-                } catch (Exception ignored) {
-                }
-                android.graphics.Bitmap finalBmp = bmp;
-                cover.post(() -> {
-                    if (!url.equals(cover.getTag())) return; // 行已复用给他歌
-                    if (finalBmp != null) {
-                        cover.setImageBitmap(finalBmp);
-                        cover.setVisibility(View.VISIBLE);
-                        h.icon.setVisibility(View.GONE);
-                    } else {
-                        cover.setVisibility(View.GONE);
-                        h.icon.setVisibility(View.VISIBLE);
-                    }
-                });
+            if (h.artwork.matches(cover, s, url)) return;
+            h.artwork.clear(cover);
+            cover.setVisibility(View.GONE);
+            h.icon.setVisibility(View.VISIBLE);
+            if (url == null || url.isEmpty()) return;
+            h.artwork.bind(cover, s, url, 42, true, bitmap -> {
+                cover.setImageBitmap(bitmap);
+                cover.setVisibility(View.VISIBLE);
+                h.icon.setVisibility(View.GONE);
             });
         }
 
+        @Override public void onViewRecycled(VH holder) {
+            holder.artwork.clear(holder.cover);
+            super.onViewRecycled(holder);
+        }
+
         static class VH extends RecyclerView.ViewHolder {
+            final MusicCoverLoader.Target artwork = new MusicCoverLoader.Target();
             TextView title, artist, duration, vipBadge, icon;
             ImageView cover;
             ImageButton addBtn;

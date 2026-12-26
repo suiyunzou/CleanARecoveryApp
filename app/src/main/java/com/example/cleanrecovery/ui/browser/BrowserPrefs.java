@@ -15,7 +15,7 @@ import java.util.Locale;
 import java.util.Set;
 
 /**
- * 浏览器设置（UA / 夜间模式 / JS / 图片 / 首页 / 代理状态）。
+ * 浏览器设置（UA / 夜间模式 / JS / 图片 / 首页）。
  *
  * <p>基于 SharedPreferences，纯 Java，无新依赖。</p>
  */
@@ -28,8 +28,6 @@ public final class BrowserPrefs {
     private static final String K_JS = "js_enabled";
     private static final String K_IMAGES = "images_enabled";
     private static final String K_HOME = "home_url";
-    private static final String K_PROXY_ON = "proxy_on";
-    private static final String K_PROXY_NODE = "proxy_node_name";
     private static final String K_SEARCH_ENGINE = "search_engine"; // 0=YT,1=Google,2=Bing,3=Baidu,4=DDG,5=custom
     private static final String K_SEARCH_PREFIX = "search_prefix";
     private static final String K_SEARCH_CUSTOM_TITLE = "search_custom_title";
@@ -77,34 +75,37 @@ public final class BrowserPrefs {
     private static final String K_SITE_DESKTOP_MODE = "site_desktop_mode";
     private static final String K_SITE_ADBLOCK_MODE = "site_adblock_mode";
     private static final String K_SITE_INCOGNITO_MODE = "site_incognito_mode";
-    private static final String K_HOME_LOGO_MODE = "home_logo_mode"; // 0=default,1=image,2=text,3=html,4=hidden
-    private static final String K_HOME_LOGO_TEXT = "home_logo_text";
-    private static final String K_HOME_LOGO_URI = "home_logo_uri";
-    private static final String K_HOME_LOGO_SIZE = "home_logo_size";
-    private static final String K_HOME_LOGO_WIDTH = "home_logo_width";
-    private static final String K_HOME_LOGO_RADIUS = "home_logo_radius";
-    private static final String K_HOME_LOGO_BOLD = "home_logo_bold";
-    private static final String K_HOME_LOGO_ITALIC = "home_logo_italic";
-    private static final String K_HOME_BG_COLOR = "home_bg_color";
-    private static final String K_HOME_BG_URI = "home_bg_uri";
-    private static final String K_HOME_BG_OPACITY = "home_bg_opacity";
-    private static final String K_HOME_BG_BLUR = "home_bg_blur";
-    private static final String K_HOME_SEARCH_VISIBLE = "home_search_visible";
-    private static final String K_HOME_SEARCH_RADIUS = "home_search_radius";
-    private static final String K_HOME_SEARCH_ALPHA = "home_search_alpha";
-    private static final String K_HOME_SEARCH_STROKE = "home_search_stroke";
-    private static final String K_HOME_SEARCH_LINE = "home_search_line";
-    private static final String K_HOME_SEARCH_STROKE_ALPHA = "home_search_stroke_alpha";
-    private static final String K_HOME_SEARCH_STYLE = "home_search_style";
-    private static final String K_HOME_SEARCH_EFFECT = "home_search_effect";
-    private static final String K_HOME_FAV_WIDTH = "home_fav_width";
-    private static final String K_HOME_FAV_HEIGHT = "home_fav_height";
-    private static final String K_HOME_FAV_RADIUS = "home_fav_radius";
-    private static final String K_HOME_FAV_ICON_DISABLED = "home_fav_icon_disabled";
-    private static final String K_HOME_FAV_TITLE_DISABLED = "home_fav_title_disabled";
-    private static final String K_HOME_FAV_ICON_STYLE = "home_fav_icon_style";
-    private static final String K_HOME_FAV_ICON_COLOR = "home_fav_icon_color";
-    private static final String K_HOME_CUSTOM_CSS = "home_custom_css";
+
+    // Missing and newly introduced fields are private until explicitly reviewed for backup.
+    private static final Set<String> PORTABLE_SETTINGS = Collections.unmodifiableSet(
+            new HashSet<>(java.util.Arrays.asList(
+                    K_NIGHT, K_JS, K_IMAGES, K_SEARCH_SUGGESTIONS, K_SEARCH_TOOLBAR_ON,
+                    K_TOOLBAR_MODE, K_TEXT_ZOOM, K_ADBLOCK, K_BLOCKED_HOSTS, K_BLOCKED_URL_RULES,
+                    K_COSMETIC_RULES, K_MENU_ORDER, K_MENU_HIDDEN, K_DO_NOT_TRACK, K_DISABLE_WEBRTC,
+                    K_DATA_SAVER, K_AUTO_SNIFFER, K_DISABLE_CUSTOM_TABS, K_SIMPLE_UA,
+                    "language", "home_mode", "home_custom_url", "scripts_enabled")));
+
+    static String portableType(String key) {
+        if (!PORTABLE_SETTINGS.contains(key)) return null;
+        switch (key) {
+            case K_MENU_HIDDEN: case K_BLOCKED_HOSTS: case K_BLOCKED_URL_RULES: case K_COSMETIC_RULES:
+                return "s";
+            case K_MENU_ORDER: case "home_custom_url":
+                return "t";
+            case K_SEARCH_SUGGESTIONS: case K_TOOLBAR_MODE: case K_TEXT_ZOOM:
+            case "language": case "home_mode":
+                return "i";
+            default: return "b";
+        }
+    }
+
+    static java.util.Map<String, Object> portableSettings(java.util.Map<String, ?> source) {
+        java.util.Map<String, Object> settings = new java.util.LinkedHashMap<>();
+        for (String key : PORTABLE_SETTINGS) {
+            if (source.containsKey(key)) settings.put(key, source.get(key));
+        }
+        return settings;
+    }
 
     private final SharedPreferences sp;
 
@@ -141,11 +142,7 @@ public final class BrowserPrefs {
     }
     public void setHomeUrl(String url) { sp.edit().putString(K_HOME, url).apply(); }
 
-    public boolean proxyOn() { return sp.getBoolean(K_PROXY_ON, false); }
-    public void setProxyOn(boolean v) { sp.edit().putBoolean(K_PROXY_ON, v).apply(); }
 
-    public String proxyNodeName() { return sp.getString(K_PROXY_NODE, ""); }
-    public void setProxyNodeName(String name) { sp.edit().putString(K_PROXY_NODE, name).apply(); }
 
     /** 搜索引擎索引：0=YouTube,1=Google,2=Bing,3=Baidu,4=DuckDuckGo,5=自定义。 */
     public int searchEngine() { return sp.getInt(K_SEARCH_ENGINE, SearchEngines.GOOGLE); }
@@ -252,12 +249,16 @@ public final class BrowserPrefs {
     }
 
     public void rememberSearch(String query) {
-        if (query == null || query.trim().isEmpty()) return;
+        if (incognitoMode() || query == null || query.trim().isEmpty()) return;
         ArrayList<String> values = new ArrayList<>(searchHistory());
         values.remove(query.trim());
         values.add(0, query.trim());
         while (values.size() > 30) values.remove(values.size() - 1);
         sp.edit().putString(K_SEARCH_HISTORY, new JSONArray(values).toString()).apply();
+    }
+
+    void clearSearchHistory() {
+        sp.edit().remove(K_SEARCH_HISTORY).apply();
     }
 
     /** 搜索建议 bit：1=收藏,2=书签,4=标签页,8=历史,16=搜索引擎,32=搜索历史；Via 默认 31。 */
@@ -371,106 +372,9 @@ public final class BrowserPrefs {
         }
     }
 
-
-    // ===== Via 主页定制：Logo / 搜索框 / 背景 =====
-    public int homeLogoMode() { return sp.getInt(K_HOME_LOGO_MODE, 0); }
-    public void setHomeLogoMode(int mode) { sp.edit().putInt(K_HOME_LOGO_MODE, mode).apply(); }
-    public String homeLogoText() { return sp.getString(K_HOME_LOGO_TEXT, "枢"); }
-    public void setHomeLogoText(String text) { sp.edit().putString(K_HOME_LOGO_TEXT, text == null ? "" : text).apply(); }
-    public String homeLogoUri() { return sp.getString(K_HOME_LOGO_URI, ""); }
-    public void setHomeLogoUri(String uri) { sp.edit().putString(K_HOME_LOGO_URI, uri == null ? "" : uri).apply(); }
-    public int homeLogoTextSize() { return sp.getInt("home_logo_text_size", 28); }
-    public void setHomeLogoTextSize(int value) { sp.edit().putInt("home_logo_text_size", clamp(value, 10, 63)).apply(); }
-    public int homeLogoSize() { return sp.getInt(K_HOME_LOGO_SIZE, 72); }
-    public void setHomeLogoSize(int size) { sp.edit().putInt(K_HOME_LOGO_SIZE, clamp(size, 0, 127)).apply(); }
-    public int homeLogoWidth() { return sp.getInt(K_HOME_LOGO_WIDTH, 0); }
-    public void setHomeLogoWidth(int width) { sp.edit().putInt(K_HOME_LOGO_WIDTH, clamp(width, 0, 127)).apply(); }
-    public int homeLogoRadius() { return sp.getInt(K_HOME_LOGO_RADIUS, 50); }
-    public void setHomeLogoRadius(int radius) { sp.edit().putInt(K_HOME_LOGO_RADIUS, clamp(radius, 0, 100)).apply(); }
-    public boolean homeLogoBold() { return sp.getBoolean(K_HOME_LOGO_BOLD, true); }
-    public void setHomeLogoBold(boolean on) { sp.edit().putBoolean(K_HOME_LOGO_BOLD, on).apply(); }
-    public boolean homeLogoItalic() { return sp.getBoolean(K_HOME_LOGO_ITALIC, false); }
-    public void setHomeLogoItalic(boolean on) { sp.edit().putBoolean(K_HOME_LOGO_ITALIC, on).apply(); }
-
-    public int homeBackgroundShade() { return sp.getInt("home_background_shade", 0); }
-    public void setHomeBackgroundShade(int value) { sp.edit().putInt("home_background_shade", clamp(value, 0, 80)).apply(); }
-    public boolean homeBackgroundDark() {
-        if (!homeBackgroundUri().isEmpty() && sp.contains("home_background_dark")) return sp.getBoolean("home_background_dark", false);
-        int color = homeBackgroundColor();
-        return android.graphics.Color.red(color) * .299 + android.graphics.Color.green(color) * .587
-            + android.graphics.Color.blue(color) * .114 < 192;
-    }
-    public void setHomeBackgroundDark(boolean value) { sp.edit().putBoolean("home_background_dark", value).apply(); }
-    public int homeBackgroundColor() { return sp.getInt(K_HOME_BG_COLOR, 0xffffffff); }
-    public void setHomeBackgroundColor(int color) { sp.edit().putInt(K_HOME_BG_COLOR, color).apply(); }
-    public String homeBackgroundUri() { return sp.getString(K_HOME_BG_URI, ""); }
-    public void setHomeBackgroundUri(String uri) { sp.edit().putString(K_HOME_BG_URI, uri == null ? "" : uri).apply(); }
-    public int homeBackgroundOpacity() { return sp.getInt(K_HOME_BG_OPACITY, 100); }
-    public void setHomeBackgroundOpacity(int opacity) { sp.edit().putInt(K_HOME_BG_OPACITY, clamp(opacity, 0, 100)).apply(); }
-    public boolean homeBackgroundBlur() { return sp.getBoolean(K_HOME_BG_BLUR, false); }
-    public void setHomeBackgroundBlur(boolean on) { sp.edit().putBoolean(K_HOME_BG_BLUR, on).apply(); }
-
-    public boolean homeSearchVisible() { return sp.getBoolean(K_HOME_SEARCH_VISIBLE, true); }
-    public void setHomeSearchVisible(boolean visible) { sp.edit().putBoolean(K_HOME_SEARCH_VISIBLE, visible).apply(); }
-    public int homeSearchRadius() { return sp.getInt(K_HOME_SEARCH_RADIUS, 100); }
-    public void setHomeSearchRadius(int radius) { sp.edit().putInt(K_HOME_SEARCH_RADIUS, clamp(radius, 0, 100)).apply(); }
-    public int homeSearchAlpha() { return sp.getInt(K_HOME_SEARCH_ALPHA, 0); }
-    public void setHomeSearchAlpha(int alpha) { sp.edit().putInt(K_HOME_SEARCH_ALPHA, clamp(alpha, 0, 100)).apply(); }
-    public int homeSearchStroke() { return sp.getInt(K_HOME_SEARCH_STROKE, 1); }
-    public void setHomeSearchStroke(int stroke) { sp.edit().putInt(K_HOME_SEARCH_STROKE, clamp(stroke, 0, 7)).apply(); }
-    public boolean homeSearchLine() { return sp.getBoolean(K_HOME_SEARCH_LINE, false); }
-    public void setHomeSearchLine(boolean on) { sp.edit().putBoolean(K_HOME_SEARCH_LINE, on).apply(); }
-    public int homeSearchStrokeAlpha() { return sp.getInt(K_HOME_SEARCH_STROKE_ALPHA, 24); }
-    public void setHomeSearchStrokeAlpha(int value) { sp.edit().putInt(K_HOME_SEARCH_STROKE_ALPHA, clamp(value, 0, 100)).apply(); }
-    public int homeSearchStyle() { return sp.getInt(K_HOME_SEARCH_STYLE, 0); }
-    public void setHomeSearchStyle(int value) { sp.edit().putInt(K_HOME_SEARCH_STYLE, value).apply(); }
-    public int homeSearchEffect() { return sp.getInt(K_HOME_SEARCH_EFFECT, 0); }
-    public void setHomeSearchEffect(int value) { sp.edit().putInt(K_HOME_SEARCH_EFFECT, value).apply(); }
-
-    public void resetHomeLogo() {
-        sp.edit().remove(K_HOME_LOGO_MODE).remove(K_HOME_LOGO_TEXT).remove(K_HOME_LOGO_URI)
-                .remove(K_HOME_LOGO_SIZE).remove(K_HOME_LOGO_WIDTH).remove(K_HOME_LOGO_RADIUS)
-                .remove(K_HOME_LOGO_BOLD).remove(K_HOME_LOGO_ITALIC).remove("home_logo_text_size").apply();
-    }
-    public void resetHomeBackground() {
-        sp.edit().remove(K_HOME_BG_COLOR).remove(K_HOME_BG_URI).remove(K_HOME_BG_OPACITY)
-                .remove(K_HOME_BG_BLUR).remove("home_background_shade").remove("home_background_dark").apply();
-    }
-    public void resetHomeSearch() {
-        sp.edit().remove(K_HOME_SEARCH_VISIBLE).remove(K_HOME_SEARCH_RADIUS)
-                .remove(K_HOME_SEARCH_ALPHA).remove(K_HOME_SEARCH_STROKE).remove(K_HOME_SEARCH_STROKE_ALPHA)
-                .remove(K_HOME_SEARCH_STYLE).remove(K_HOME_SEARCH_EFFECT)
-                .remove(K_HOME_SEARCH_LINE).apply();
-    }
-
-    public int homeFavoriteRawWidth() { return sp.getInt(K_HOME_FAV_WIDTH, 46); }
-    public int homeFavoriteRawHeight() { return sp.getInt(K_HOME_FAV_HEIGHT, 0); }
-    public int homeFavoriteWidth() { int w = homeFavoriteRawWidth(), h = homeFavoriteRawHeight(); return w != 0 ? w : h != 0 ? h : 54; }
-    public void setHomeFavoriteWidth(int width) { sp.edit().putInt(K_HOME_FAV_WIDTH, clamp(width, 0, 80)).apply(); }
-    public int homeFavoriteHeight() { int h = homeFavoriteRawHeight(); return h == 0 ? homeFavoriteWidth() : h; }
-    public void setHomeFavoriteHeight(int height) { sp.edit().putInt(K_HOME_FAV_HEIGHT, clamp(height, 0, 80)).apply(); }
-    public int homeFavoriteRadius() { return sp.getInt(K_HOME_FAV_RADIUS, 100); }
-    public void setHomeFavoriteRadius(int radius) { sp.edit().putInt(K_HOME_FAV_RADIUS, clamp(radius, 0, 100)).apply(); }
-    public boolean homeFavoriteIconDisabled() { return sp.getBoolean(K_HOME_FAV_ICON_DISABLED, false); }
-    public void setHomeFavoriteIconDisabled(boolean disabled) { sp.edit().putBoolean(K_HOME_FAV_ICON_DISABLED, disabled).apply(); }
-    public boolean homeFavoriteTitleDisabled() { return sp.getBoolean(K_HOME_FAV_TITLE_DISABLED, false); }
-    public void setHomeFavoriteTitleDisabled(boolean disabled) { sp.edit().putBoolean(K_HOME_FAV_TITLE_DISABLED, disabled).apply(); }
-    public int homeFavoriteIconStyle() { return sp.getInt(K_HOME_FAV_ICON_STYLE, 0); }
-    public void setHomeFavoriteIconStyle(int value) { sp.edit().putInt(K_HOME_FAV_ICON_STYLE, value).apply(); }
-    public int homeFavoriteIconColor() { return sp.getInt(K_HOME_FAV_ICON_COLOR, 0); }
-    public void setHomeFavoriteIconColor(int value) { sp.edit().putInt(K_HOME_FAV_ICON_COLOR, value).apply(); }
-    public String homeCustomCss() { return sp.getString(K_HOME_CUSTOM_CSS, ""); }
-    public void setHomeCustomCss(String value) { sp.edit().putString(K_HOME_CUSTOM_CSS, value == null ? "" : value).apply(); }
-    public void resetHomeFavorites() {
-        sp.edit().remove(K_HOME_FAV_WIDTH).remove(K_HOME_FAV_HEIGHT).remove(K_HOME_FAV_RADIUS)
-                .remove(K_HOME_FAV_ICON_DISABLED).remove(K_HOME_FAV_TITLE_DISABLED)
-                .remove(K_HOME_FAV_ICON_STYLE).remove(K_HOME_FAV_ICON_COLOR).apply();
-    }
-
-    private static int clamp(int value, int min, int max) { return Math.max(min, Math.min(max, value)); }
-
     /** 工具栏模式：0=工具栏在上,1=传统,2=工具栏在下,3=双行。 */
     public int toolbarMode() { return sp.getInt(K_TOOLBAR_MODE, 1); }
+    public boolean hasChosenToolbarMode() { return sp.contains(K_TOOLBAR_MODE); }
     public void setToolbarMode(int mode) { sp.edit().putInt(K_TOOLBAR_MODE, mode).apply(); }
 
     public int textZoom() { return sp.getInt(K_TEXT_ZOOM, 100); }
@@ -1498,16 +1402,16 @@ public final class BrowserPrefs {
      * P0③ 合一：浏览器四处落盘路径统一由此消费。
      */
     public java.io.File downloadDirFile() {
+        String configured = downloadDir();
+        if (configured == null || configured.trim().isEmpty()) return null;
         try {
-            String configured = downloadDir();
-            if (configured == null || configured.trim().isEmpty()) return null;
-            java.io.File dir = new java.io.File(configured.trim());
-            if (!dir.exists()) dir.mkdirs();
-            if (dir.isDirectory() && dir.canWrite()) return dir;
-        } catch (Exception ignored) {
+            return com.example.cleanrecovery.util.NewFileCommit.requireWritableDirectory(
+                    new java.io.File(configured.trim()));
+        } catch (java.io.IOException error) {
+            return null;
         }
-        return null;
     }
+
     public String downloadDir() { return s("download_dir", "/sdcard/Download"); }
     public void setDownloadDir(String v) { put("download_dir", v); }
     public int downloadManager() { return i("download_manager", 0); }
@@ -1516,7 +1420,13 @@ public final class BrowserPrefs {
     public void setExternalPlayer(int v) { put("external_player", v); }
     /** 退出时清除数据（默认空＝不清除；用户在设置里勾选后生效）。 */
     public Set<String> exitClearFlags() {
-        return sp.getStringSet("exit_clear", new LinkedHashSet<>());
+        Set<String> flags = new LinkedHashSet<>(sp.getStringSet("exit_clear", new LinkedHashSet<>()));
+        // Old preferences may ask to delete the entire application's shared cache.
+        flags.remove("app_cache");
+        // Site data is a manual operation requiring a fresh, explicit confirmation.
+        flags.remove("cookies");
+        flags.remove("web_storage");
+        return flags;
     }
     public void setExitClearFlags(Set<String> v) { sp.edit().putStringSet("exit_clear", v).apply(); }
     public int restoreTabs() { return i("restore_tabs", 0); }
@@ -1550,6 +1460,8 @@ public final class BrowserPrefs {
         database.migrate(sp);
         return database;
     }
+    public String scriptRevision() { return scriptsEnabled() + ":" + scripts().revision(); }
+
     public List<String> scriptNames() {
         return scripts().names();
     }

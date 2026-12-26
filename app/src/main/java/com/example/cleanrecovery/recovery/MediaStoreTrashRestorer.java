@@ -31,6 +31,32 @@ public final class MediaStoreTrashRestorer {
                 && item.path.startsWith("content://");
     }
 
+    /** RESULT_OK is permission to check provider state, not proof that each item was restored. */
+    static boolean verifiedRestored(Context context, RecoveryItem item) {
+        if (!isMediaStoreRestorable(item)) return false;
+        try {
+            Uri uri = Uri.parse(item.path);
+            long id = android.content.ContentUris.parseId(uri);
+            android.os.Bundle query = new android.os.Bundle();
+            query.putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_INCLUDE);
+            String[] columns = {MediaStore.MediaColumns._ID, MediaStore.MediaColumns.IS_TRASHED,
+                    MediaStore.MediaColumns.IS_PENDING};
+            try (android.database.Cursor cursor = context.getContentResolver().query(uri, columns, query, null)) {
+                if (cursor == null || !cursor.moveToFirst()) return false;
+                for (String column : columns) {
+                    if (cursor.isNull(cursor.getColumnIndexOrThrow(column))) return false;
+                }
+                if (cursor.getLong(cursor.getColumnIndexOrThrow(columns[0])) != id
+                        || cursor.getInt(cursor.getColumnIndexOrThrow(columns[1])) != 0
+                        || cursor.getInt(cursor.getColumnIndexOrThrow(columns[2])) != 0
+                        || cursor.moveToNext()) return false;
+            }
+            return RecoveryCopier.checked(context, item).recoverable;
+        } catch (RuntimeException denied) {
+            return false;
+        }
+    }
+
     public static boolean anyMediaStoreRestorable(List<RecoveryItem> items) {
         if (items == null) {
             return false;

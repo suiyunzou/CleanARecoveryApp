@@ -9,7 +9,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
-import android.os.Environment;
 import android.os.IBinder;
 import android.util.Log;
 
@@ -18,7 +17,9 @@ import com.example.cleanrecovery.ui.browser.BrowserPrefs;
 import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
 
-import com.example.cleanrecovery.download.UniversalDownloadManager;
+import com.example.cleanrecovery.ui.activity.BrowserDownloadsActivity;
+import com.example.cleanrecovery.util.NewFileCommit;
+import java.io.IOException;
 
 import java.io.File;
 import java.util.HashMap;
@@ -26,46 +27,19 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 
-/**
- * 后台下载服务（隐藏模块）。
- *
- * <p>作为<b>前台服务</b>运行（{@code foregroundServiceType=dataSync}），从
- * {@link DownloadQueueManager} 获取任务并执行下载。完全无 UI，所有操作静默执行。</p>
- *
- * <h3>核心功能</h3>
- * <ul>
- *   <li>根据 {@link VideoLinkClassifier} 分类结果选择下载策略</li>
- *   <li>直接 URL：复用 {@link UniversalDownloadManager}（断点续传）</li>
- *   <li>HLS/DASH：使用 {@link SegmentMerger} 分段下载+合并</li>
- *   <li>下载后用 {@link IntegrityVerifier} 校验完整性</li>
- *   <li>速度控制：限制下载速度避免占用过多带宽</li>
- *   <li>内存优化：分片下载，流式合并</li>
- *   <li>安全存储：文件存放在应用私有目录</li>
- * </ul>
- *
- * <h3>P0 A1 改动：前台服务化</h3>
- * <p>Android 14+（API 34）对后台下载限制严格，普通后台服务在息屏/省电模式下
- * 极易被系统杀死导致下载中断。本服务转为 {@code dataSync} 类型前台服务，通过
- * 常驻通知保证进程存活，下载过程不被系统回收。</p>
- * <ul>
- *   <li>{@code onCreate} 创建通知渠道</li>
- *   <li>{@code onStartCommand} 调用 {@link #startForeground} 提升为前台服务</li>
- *   <li>{@link #stopForegroundSelf} 在队列空闲时降级回普通服务（可选）</li>
- * </ul>
- */
+/** Keeps the foreground slot only while the current queue owns pending or active work. */
 public final class BackgroundDownloadService extends Service
         implements DownloadQueueManager.TaskExecutor {
     private static final String TAG = "BgDownloadSvc";
 
-    /** 最大下载速度（字节/秒），0 表示不限速。 */
-    private static final long MAX_SPEED_BPS = 2 * 1024 * 1024; // 2MB/s
-    /** 缓冲区大小（64KB，平衡内存和效率）。 */
-    private static final int BUFFER_SIZE = 64 * 1024;
+    private final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
+    private volatile int lastStartId;
 
     /** 通知渠道 ID。 */
     private static final String CHANNEL_ID = "bg_download_channel";
     /** 前台服务通知 ID（固定值，避免与其它通知冲突）。 */
-    private static final int FOREGROUND_NOTIFICATION_ID = 1001;
+    // Music playback owns 1001 and video batches own 3107. Never replace their active cards.
+    private static final int FOREGROUND_NOTIFICATION_ID = 3108;
 
     private DownloadQueueManager queueManager;
     private final AtomicLong totalDownloadedBytes = new AtomicLong(0);
@@ -80,16 +54,35 @@ public final class BackgroundDownloadService extends Service
         notificationManager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         createNotificationChannel();
         queueManager = DownloadQueueManager.getInstance();
-        queueManager.setExecutor(this);
-        // P0 A2：从 SQLite 恢复未完成任务（应用被杀重启后能续跑）
-        queueManager.init(this);
     }
 
-    @Override
-    public int onStartCommand(Intent intent, int flags, int startId) {
-        // P0 A1：立即提升为前台服务，避免下载中被系统杀死
+    @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        lastStartId = startId;
         startForegroundIfNeeded();
-        return START_STICKY; // 服务被杀后自动重启
+        queueManager.init(this);
+        if (!foregroundStarted) {
+            queueManager.startDenied(this);
+            stopSelfResult(startId);
+        } else {
+            queueManager.setExecutor(this);
+            idle();
+        }
+        return START_NOT_STICKY;
+    }
+
+    @Override public void idle() {
+        int start = lastStartId;
+        main.post(() -> {
+            if (start != lastStartId || !queueManager.detachIfIdle(this)) return;
+            if (stopSelfResult(start)) stopForegroundSelf();
+        });
+    }
+
+    @Override public void onTimeout(int startId, int fgsType) {
+        if (startId < lastStartId) return;
+        queueManager.suspend(this);
+        stopForegroundSelf();
+        stopSelfResult(startId);
     }
 
     /** 创建通知渠道（Android 8.0+ 必需）。 */
@@ -135,6 +128,7 @@ public final class BackgroundDownloadService extends Service
      * @param mainIntent  点击通知跳转的 Intent（可为 null）
      */
     private Notification buildForegroundNotification(String contentText, Intent mainIntent) {
+        if (mainIntent == null) mainIntent = new Intent(this, BrowserDownloadsActivity.class);
         PendingIntent pi = null;
         if (mainIntent != null) {
             int flag = PendingIntent.FLAG_UPDATE_CURRENT;
@@ -144,7 +138,7 @@ public final class BackgroundDownloadService extends Service
             pi = PendingIntent.getActivity(this, 0, mainIntent, flag);
         }
         NotificationCompat.Builder b = new NotificationCompat.Builder(this, CHANNEL_ID)
-                .setContentTitle("数据恢复下载")
+                .setContentTitle("文件下载")
                 .setContentText(contentText)
                 .setSmallIcon(android.R.drawable.stat_sys_download)
                 .setOngoing(true)
@@ -194,191 +188,60 @@ public final class BackgroundDownloadService extends Service
     @Override
     public void onDestroy() {
         Log.i(TAG, "后台下载服务停止");
-        if (queueManager != null) queueManager.setExecutor(null);
+        if (queueManager != null) queueManager.suspend(this);
+        stopForegroundSelf();
         super.onDestroy();
     }
 
-    /**
-     * 执行下载任务（由 DownloadQueueManager 调用）。
-     */
-    @Override
-    public File executeTask(DownloadQueueManager.DownloadTask task) {
-        Log.i(TAG, "执行任务#" + task.id + " URL=" + task.url.substring(0, Math.min(60, task.url.length())));
-        // 更新前台通知，反映当前正在下载的任务（P0 A1）
-        String displayName = (task.pageTitle != null && !task.pageTitle.isEmpty())
-                ? task.pageTitle : ("任务#" + task.id);
-        updateNotification("正在下载: " + displayName);
-
-        // 1. 分类链接
-        VideoLinkClassifier.ClassifyResult classifyResult =
-                VideoLinkClassifier.classify(task.url, task.mimeType, null);
-
-        Log.i(TAG, "分类结果: " + classifyResult.type + " ext=" + classifyResult.ext
-                + " segmented=" + classifyResult.segmented + " note=" + classifyResult.note);
-
-        // 2. 生成输出文件
-        File outFile = generateOutputFile(task, classifyResult.ext);
-        if (outFile == null) {
-            Log.w(TAG, "无法生成输出文件");
-            return null;
-        }
-
-        // 3. 构建请求头
-        Map<String, String> headers = task.rawResource ? task.requestHeaders : buildHeaders(classifyResult);
-
+    @Override public File executeTask(DownloadQueueManager.DownloadTask task) throws Exception {
+        updateNotification("正在下载 · " + (task.fileName == null ? "任务 " + task.id : task.fileName));
+        VideoLinkClassifier.ClassifyResult media = VideoLinkClassifier.classify(task.url, task.mimeType, null);
+        BrowserTransfer transfer;
         try {
-            File result;
-            // 4. 根据类型选择下载策略
-            if (task.rawResource) {
-                result = downloadDirect(task.id, task.url, outFile, headers, true);
-            } else switch (classifyResult.type) {
+            File destination = generateOutputFile(task, media.ext);
+            transfer = new BrowserTransfer(task, destination, DownloadTaskDbHelper.getInstance(this));
+            File saved = transfer.reconcile();
+            if (saved != null) return saved;
+        } catch (Exception invalid) {
+            task.noRetry = true;
+            throw new IOException("保存目录或断点不可用，请核对原目录：" + invalid.getMessage(), invalid);
+        }
+        task.checkActive();
+        Map<String, String> headers = task.rawResource ? task.requestHeaders : buildHeaders(media);
+        try {
+            if (task.rawResource) transfer.fetch(new BrowserFileDownloader(), headers, null);
+            else switch (media.type) {
                 case HLS:
-                    result = downloadHls(task.url, outFile, headers);
+                    SegmentMerger.downloadAndMergeHls(task.url, transfer.fresh(), headers,
+                            (current, total, speed) -> updateNotification("正在合并分片 " + current + "/" + total));
                     break;
                 case DASH:
-                    // DASH 暂按 HLS 方式处理（解析 mpd 获取分片）
-                    result = downloadHls(task.url, outFile, headers);
-                    break;
                 case ENCRYPTED:
-                    Log.w(TAG, "加密流暂不支持: " + task.url);
-                    return null;
-                case DIRECT_MP4:
-                case DIRECT_AUDIO:
-                case GOOGLEVIDEO:
-                case UNKNOWN:
+                    task.noRetry = true;
+                    throw new IOException("请在视频下载页重新解析此媒体链接");
                 default:
-                    result = downloadDirect(task.id, task.url, outFile, headers, false);
-                    break;
+                    transfer.fetch(new BrowserFileDownloader(), headers, null);
             }
-
-            if (result == null || !result.exists() || result.length() == 0) {
-                Log.w(TAG, "下载失败: 文件为空");
-                return null;
-            }
-
-            // 浏览器下载保存原始文件，清单、图片、压缩包等无需通过媒体解码器。
-            if (task.rawResource) {
-                task.fileHash = IntegrityVerifier.computeSha256(result);
-                task.fileSize = result.length();
-                if (task.fileHash == null) throw new java.io.IOException("Cannot hash downloaded file");
-            } else {
-                IntegrityVerifier.VerifyResult verifyResult = IntegrityVerifier.verify(result);
-                if (!verifyResult.valid) {
-                    Log.w(TAG, "完整性校验失败: " + verifyResult.errorMessage);
-                    // 删除无效文件
-                    if (!result.delete()) {
-                        Log.w(TAG, "无法删除无效文件: " + result.getName());
-                    }
-                    return null;
-                }
-                task.fileHash = verifyResult.hash;
-                task.fileSize = verifyResult.fileSize;
-            }
-
-            // 6. 记录哈希和大小
-            totalDownloadedBytes.addAndGet(task.fileSize);
+        } catch (IOException error) {
+            throw new IOException("传输失败：" + error.getMessage(), error);
+        }
+        try {
+            File result = transfer.verifyAndPublish();
+            totalDownloadedBytes.addAndGet(result.length());
             totalTasksCompleted.incrementAndGet();
-
-            Log.i(TAG, "下载+校验完成: " + result.getName()
-                    + " " + task.fileSize + "字节 hash="
-                    + (task.fileHash != null ? task.fileHash.substring(0, 12) : "null"));
-
             return result;
-        } catch (Exception e) {
-            Log.e(TAG, "下载异常: " + e.getMessage(), e);
-            // 清理临时文件
-            cleanupFile(outFile);
-            return null;
+        } catch (Exception error) {
+            task.noRetry = true;
+            throw new IOException("校验或保存失败：" + error.getMessage(), error);
         }
     }
 
-    /** 下载直接视频/音频文件（复用 UniversalDownloadManager）。 */
-    private File downloadDirect(int taskId, String url, File outFile, Map<String, String> headers, boolean rawResource) {
-        try {
-            UniversalDownloadManager manager = rawResource ? new BrowserFileDownloader() : new UniversalDownloadManager();
-            DownloadTaskDbHelper taskDb = DownloadTaskDbHelper.getInstance(this);
-            final boolean[] success = {false};
-            final String[] error = {null};
-
-            manager.download(url, outFile, headers, new com.example.cleanrecovery.download.DownloadProgressCallback() {
-                private long lastProgressAt = -1;
-                private long lastDownloaded;
-                private long lastTotal;
-
-                @Override
-                public void onProgress(long downloadedBytes, long totalBytes, long speedBps, int percent) {
-                    lastDownloaded = downloadedBytes;
-                    lastTotal = totalBytes;
-                    long now = android.os.SystemClock.elapsedRealtime();
-                    // 下载页按秒轮询；最多每半秒写一次，终态另行写入精确字节数。
-                    if (lastProgressAt < 0 || now - lastProgressAt >= 500) {
-                        taskDb.updateProgress(taskId, downloadedBytes, totalBytes);
-                        lastProgressAt = now;
-                    }
-                    // 速度控制：如果超过限制，短暂休眠
-                    if (MAX_SPEED_BPS > 0 && speedBps > MAX_SPEED_BPS) {
-                        try {
-                            Thread.sleep(50);
-                        } catch (InterruptedException ignored) {
-                            Thread.currentThread().interrupt();
-                        }
-                    }
-                }
-
-                @Override
-                public void onStatusChanged(String status, String message) {
-                }
-
-                @Override
-                public void onComplete(String path) {
-                    long size = new File(path).length();
-                    taskDb.updateProgress(taskId, size, size);
-                    success[0] = true;
-                }
-
-                @Override
-                public void onError(String errorCode, String message) {
-                    taskDb.updateProgress(taskId, lastDownloaded, lastTotal);
-                    error[0] = message;
-                    Log.w(TAG, "下载错误[" + errorCode + "]: " + message);
-                }
-            });
-
-            return success[0] ? outFile : null;
-        } catch (Exception e) {
-            Log.e(TAG, "直接下载异常: " + e.getMessage(), e);
-            return null;
-        }
-    }
-
-    /** 下载 HLS/DASH 流（分段下载+合并）。 */
-    private File downloadHls(String m3u8Url, File outFile, Map<String, String> headers) {
-        try {
-            SegmentMerger.downloadAndMergeHls(m3u8Url, outFile, headers,
-                    (current, total, speedBps) -> {
-                        // 速度控制
-                        if (MAX_SPEED_BPS > 0 && speedBps > MAX_SPEED_BPS) {
-                            try {
-                                Thread.sleep(50);
-                            } catch (InterruptedException ignored) {
-                                Thread.currentThread().interrupt();
-                            }
-                        }
-                        if (current % 10 == 0 || current == total) {
-                            Log.d(TAG, "HLS下载进度: " + current + "/" + total);
-                        }
-                    });
-            return outFile;
-        } catch (Exception e) {
-            Log.e(TAG, "HLS下载异常: " + e.getMessage(), e);
-            return null;
-        }
-    }
-
-    /** 生成输出文件（安全存储在应用私有目录）。 */
-    private File generateOutputFile(DownloadQueueManager.DownloadTask task, String ext) {
-        File dir = getDownloadDir();
-        if (dir == null) return null;
+    private File generateOutputFile(DownloadQueueManager.DownloadTask task, String ext) throws IOException {
+        String path = task.directory != null ? task.directory : new BrowserPrefs(this).downloadDir();
+        if (path == null || path.trim().isEmpty()) throw new IOException("请设置下载目录");
+        File dir = NewFileCommit.requireWritableDirectory(new File(path));
+        if ((dir.getCanonicalPath() + File.separator).startsWith(getDataDir().getCanonicalPath() + File.separator))
+            throw new IOException("不可下载到应用内部数据目录");
 
         // 从页面标题生成文件名
         String baseName = "video_" + task.id;
@@ -408,46 +271,8 @@ public final class BackgroundDownloadService extends Service
         }
 
         String fileName = baseName + extSuffix;
-        File outFile = new File(dir, fileName);
-
-        // 避免覆盖已存在文件
-        int counter = 1;
-        while (outFile.exists()) {
-            outFile = new File(dir, baseName + "_" + counter + extSuffix);
-            counter++;
-        }
-
-        return outFile;
-    }
-
-    /** 获取下载目录（P0③：设置→下载目录 优先，回退应用私有目录）。 */
-    private File getDownloadDir() {
-        try {
-            File configured = new BrowserPrefs(this).downloadDirFile();
-            if (configured != null) return configured;
-        } catch (Exception ignored) {
-        }
-        // 优先使用外部存储的私有目录（无需权限，应用卸载时清除）
-        File base = getExternalFilesDir(null);
-        if (base == null) {
-            base = getFilesDir();
-        }
-        File dir = new File(base, ".bg_downloads");
-        if (!dir.exists() && !dir.mkdirs()) {
-            // 回退到外部公共目录
-            File externalRoot = Environment.getExternalStorageDirectory();
-            if (externalRoot != null && "mounted".equals(Environment.getExternalStorageState())) {
-                dir = new File(new File(externalRoot, "DataRecovery"), ".bg_downloads");
-                if (!dir.exists() && !dir.mkdirs()) {
-                    Log.w(TAG, "无法创建下载目录: " + dir);
-                    return null;
-                }
-            } else {
-                Log.w(TAG, "无法创建下载目录");
-                return null;
-            }
-        }
-        return dir;
+        if (fileName.isEmpty() || ".".equals(fileName) || "..".equals(fileName)) throw new IOException("文件名无效");
+        return new File(dir, fileName);
     }
 
     /** 构建请求头。 */
@@ -462,15 +287,6 @@ public final class BackgroundDownloadService extends Service
             headers.put("Accept", "*/*");
         }
         return headers;
-    }
-
-    /** 清理文件。 */
-    private void cleanupFile(File file) {
-        if (file != null && file.exists()) {
-            if (!file.delete()) {
-                Log.w(TAG, "无法删除文件: " + file.getName());
-            }
-        }
     }
 
     /** 文件名清理。 */

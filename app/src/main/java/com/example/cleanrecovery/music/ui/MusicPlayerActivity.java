@@ -5,7 +5,6 @@ import android.app.Dialog;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
 import android.os.Bundle;
@@ -36,11 +35,10 @@ import com.example.cleanrecovery.music.data.RemotePlaylist;
 import com.example.cleanrecovery.music.data.SongInfo;
 import com.example.cleanrecovery.music.download.DownloadManager;
 import com.example.cleanrecovery.music.player.MusicPlayer;
+import com.example.cleanrecovery.music.player.PlaybackProgress;
 import com.example.cleanrecovery.music.player.PlaybackQueue;
 import com.example.cleanrecovery.ui.widget.SystemUiHelper;
 
-import java.io.InputStream;
-import java.net.URL;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Executors;
@@ -57,7 +55,6 @@ public final class MusicPlayerActivity extends Activity implements MusicPlayer.C
     private static final String KEY_LYRICS_FONT_SP = "lyrics_font_sp";
     private static final String KEY_LYRICS_THEME = "lyrics_theme_v2";
     private static final String KEY_LYRICS_VISIBLE = "lyrics_visible";
-    private static final String KEY_VIPER_EFFECT = "viper_effect";
     private static final String KEY_PLAY_QUALITY = "play_quality";
 
     private MusicApp app;
@@ -70,6 +67,7 @@ public final class MusicPlayerActivity extends Activity implements MusicPlayer.C
     private TextView currentLyricText;
     private TextView nextLyricText;
     private ImageView coverImage;
+    private MusicCoverLoader.Request coverRequest;
     private View coverDisc;
     private android.animation.ObjectAnimator discRotate;
     private ImageButton playButton;
@@ -120,7 +118,8 @@ public final class MusicPlayerActivity extends Activity implements MusicPlayer.C
         app = MusicApp.init(this);
         app.player.addCallback(this);
         // 定时到点提示（进程级定时器在 MusicPlayer 内，页面销毁不失效）
-        app.player.setSleepFireCallback(() -> GlassToast.makeText(getApplicationContext(),
+        android.content.Context application = getApplicationContext();
+        app.player.setSleepFireCallback(() -> GlassToast.makeText(application,
                 R.string.music_sleep_timer_stopped, GlassToast.LENGTH_SHORT).show());
 
         bindViews();
@@ -171,7 +170,7 @@ public final class MusicPlayerActivity extends Activity implements MusicPlayer.C
         int total = app.player.getDuration();
         seekBar.setClimax(climaxStartMs, total);
         if (!seekTracking) {
-            seekBar.setProgress(total > 0 ? cur * 1000 / total : 0);
+            seekBar.setProgress(PlaybackProgress.progress(cur, total));
             currentTimeText.setText(formatMs(cur));
         }
         if (total > 0) totalTimeText.setText(formatMs(total));
@@ -182,6 +181,7 @@ public final class MusicPlayerActivity extends Activity implements MusicPlayer.C
     @Override
     protected void onDestroy() {
         lyricsRequestId++;
+        if (coverRequest != null) coverRequest.cancel();
         lyricsExecutor.shutdownNow();
         if (lyricsSettingsDialog != null) lyricsSettingsDialog.dismiss();
         app.player.removeCallback(this);
@@ -302,7 +302,7 @@ public final class MusicPlayerActivity extends Activity implements MusicPlayer.C
             @Override public void onProgressChanged(SeekBar bar, int p, boolean fromUser) {
                 if (!fromUser) return;
                 int duration = app.player.getDuration();
-                if (duration > 0) currentTimeText.setText(formatMs(p * duration / 1000));
+                if (duration > 0) currentTimeText.setText(formatMs(PlaybackProgress.position(p, duration)));
                 updateSeekPreview();
             }
             @Override public void onStartTrackingTouch(SeekBar bar) { seekTracking = true; seekPreview.setVisibility(View.VISIBLE); updateSeekPreview(); }
@@ -311,7 +311,7 @@ public final class MusicPlayerActivity extends Activity implements MusicPlayer.C
                 seekPreview.setVisibility(View.INVISIBLE);
                 int duration = app.player.getDuration();
                 if (duration > 0) {
-                    app.player.seekTo(bar.getProgress() * duration / 1000);
+                    app.player.seekTo(PlaybackProgress.position(bar.getProgress(), duration));
                     syncProgressFromPlayer();
                 }
             }
@@ -319,7 +319,7 @@ public final class MusicPlayerActivity extends Activity implements MusicPlayer.C
     }
 
     private void updateSeekPreview() {
-        seekPreview.setText(formatMs((int) ((long) seekBar.getProgress() * app.player.getDuration() / 1000)));
+        seekPreview.setText(formatMs(PlaybackProgress.position(seekBar.getProgress(), app.player.getDuration())));
         seekPreview.post(() -> {
             float x = seekBar.getX() + seekBar.positionX(seekBar.getProgress() / 1000f)
                     - seekPreview.getWidth() / 2f;
@@ -388,7 +388,7 @@ public final class MusicPlayerActivity extends Activity implements MusicPlayer.C
         endOfQueue.setOnClickListener(v -> {
             app.player.setSleepMode(MusicPlayer.SleepMode.END_OF_QUEUE);
             dialog.dismiss();
-            GlassToast.makeText(this, R.string.music_sleep_end_of_queue, GlassToast.LENGTH_SHORT).show();
+            GlassToast.makeText(this, R.string.core_music_sleep_pass, GlassToast.LENGTH_SHORT).show();
         });
         root.addView(endOfQueue);
         showBottomDialog(dialog, root);
@@ -1382,9 +1382,9 @@ public final class MusicPlayerActivity extends Activity implements MusicPlayer.C
                     downloadCurrentSong();
                 }));
         row1.addView(moreGridItem(R.drawable.ic_more_sound_effect_filled,
-                getString(R.string.music_more_sound_effect), null, () -> {
+                getString(R.string.music_more_sound_effect), getString(R.string.core_music_unavailable), () -> {
                     dialog.dismiss();
-                    toggleViperEffect();
+                    GlassToast.makeText(this, R.string.core_music_effect_unavailable, GlassToast.LENGTH_SHORT).show();
                 }));
         row1.addView(moreGridItem(R.drawable.ic_more_speed_filled,
                 getString(R.string.music_more_speed), null, () -> {
@@ -1490,23 +1490,13 @@ public final class MusicPlayerActivity extends Activity implements MusicPlayer.C
         return col;
     }
 
-    /** 蝰蛇音效开关（状态持久化，暂作为音效入口占位）。 */
-    private void toggleViperEffect() {
-        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
-        boolean on = !prefs.getBoolean(KEY_VIPER_EFFECT, false);
-        prefs.edit().putBoolean(KEY_VIPER_EFFECT, on).apply();
-        GlassToast.makeText(this, on ? R.string.music_more_sound_effect_on
-                : R.string.music_more_sound_effect_off, GlassToast.LENGTH_SHORT).show();
-    }
-
-    /** 歌曲信息：歌名/歌手/时长/当前音质。 */
     private void showSongInfo() {
         SongInfo song = app.player.currentSong();
         if (song == null) {
             GlassToast.makeText(this, R.string.music_queue_empty, GlassToast.LENGTH_SHORT).show();
             return;
         }
-        String message = getString(R.string.music_song_info_format,
+        String message = getString(R.string.core_music_song_details,
                 song.title, song.artist, song.durationFormatted(),
                 getString(qualityNameRes(currentQuality())));
         new android.app.AlertDialog.Builder(this)
@@ -1523,7 +1513,7 @@ public final class MusicPlayerActivity extends Activity implements MusicPlayer.C
         root.setPadding(dp(20), dp(18), dp(20), dp(20));
 
         TextView title = new TextView(this);
-        title.setText(R.string.music_more_quality);
+        title.setText(R.string.core_music_preference);
         title.setTextColor(getColor(R.color.text_primary));
         title.setTextSize(16);
         title.setTypeface(title.getTypeface(), android.graphics.Typeface.BOLD);
@@ -1563,7 +1553,7 @@ public final class MusicPlayerActivity extends Activity implements MusicPlayer.C
                 getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                         .putString(KEY_PLAY_QUALITY, token).apply();
                 dialog.dismiss();
-                GlassToast.makeText(this, getString(R.string.music_quality_set,
+                GlassToast.makeText(this, getString(R.string.core_music_quality_set,
                         getString(qualityNameRes(token))), GlassToast.LENGTH_SHORT).show();
             });
             root.addView(row, new LinearLayout.LayoutParams(
@@ -1618,43 +1608,51 @@ public final class MusicPlayerActivity extends Activity implements MusicPlayer.C
             GlassToast.makeText(this, R.string.music_save_cover_failed, GlassToast.LENGTH_SHORT).show();
             return;
         }
-        String url = song.imgUrl;
-        Executors.newSingleThreadExecutor().execute(() -> {
-            boolean saved = false;
-            try (InputStream input = new URL(url).openStream()) {
-                Bitmap bitmap = BitmapFactory.decodeStream(input);
-                if (bitmap != null) {
-                    saved = persistCover(bitmap, song);
-                }
-            } catch (Exception ignored) {
-            }
-            boolean finalSaved = saved;
-            ui.post(() -> GlassToast.makeText(this, finalSaved
-                    ? R.string.music_save_cover_done : R.string.music_save_cover_failed,
-                    GlassToast.LENGTH_SHORT).show());
+        android.content.Context context = getApplicationContext();
+        MusicCoverLoader.loadForSave(song.imgUrl, bitmap -> {
+            boolean saved = bitmap != null && persistCover(context, bitmap, song.title);
+            new android.os.Handler(android.os.Looper.getMainLooper()).post(() ->
+                    GlassToast.makeText(context, saved ? R.string.music_save_cover_done :
+                            R.string.music_save_cover_failed, GlassToast.LENGTH_SHORT).show());
         });
     }
 
-    private boolean persistCover(Bitmap bitmap, SongInfo song) {
+    private static boolean persistCover(android.content.Context context, Bitmap bitmap, String title) {
         android.content.ContentValues values = new android.content.ContentValues();
         values.put(android.provider.MediaStore.Images.Media.DISPLAY_NAME,
-                (song.title == null || song.title.isEmpty() ? "cover" : song.title) + ".jpg");
+                (title == null || title.isEmpty() ? "cover" : title.replace('/', '_')) + ".jpg");
         values.put(android.provider.MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
-        if (android.os.Build.VERSION.SDK_INT >= 29) {
+        boolean modern = android.os.Build.VERSION.SDK_INT >= 29;
+        if (modern) {
             values.put(android.provider.MediaStore.Images.Media.RELATIVE_PATH,
                     android.os.Environment.DIRECTORY_PICTURES + "/CleanRecovery");
+            values.put(android.provider.MediaStore.Images.Media.IS_PENDING, 1);
         }
+        android.content.ContentResolver resolver = context.getContentResolver();
+        android.net.Uri uri = null;
+        boolean complete = false;
         try {
-            android.net.Uri uri = getContentResolver().insert(
-                    android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+            uri = resolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
             if (uri == null) return false;
-            try (java.io.OutputStream out = getContentResolver().openOutputStream(uri)) {
-                if (out == null) return false;
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out);
+            try (java.io.OutputStream out = resolver.openOutputStream(uri)) {
+                if (out == null || !bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)) return false;
             }
+            try (java.io.InputStream in = resolver.openInputStream(uri)) {
+                if (in == null || in.read() != 0xff || in.read() != 0xd8) return false;
+            }
+            if (modern) {
+                values.clear();
+                values.put(android.provider.MediaStore.Images.Media.IS_PENDING, 0);
+                if (resolver.update(uri, values, null, null) != 1) return false;
+            }
+            complete = true;
             return true;
-        } catch (Exception exception) {
+        } catch (Exception failure) {
             return false;
+        } finally {
+            if (!complete && uri != null) {
+                try { resolver.delete(uri, null, null); } catch (RuntimeException ignored) {}
+            }
         }
     }
 
@@ -1826,22 +1824,17 @@ public final class MusicPlayerActivity extends Activity implements MusicPlayer.C
     }
 
     private void loadCover(SongInfo song) {
+        if (coverRequest != null) coverRequest.cancel();
+        coverImage.setImageDrawable(null);
         coverImage.setVisibility(View.GONE);
         coverText.setVisibility(View.VISIBLE);
         if (song == null || song.imgUrl == null || song.imgUrl.isEmpty()) return;
-        String url = song.imgUrl;
-        Executors.newSingleThreadExecutor().execute(() -> {
-            try (InputStream input = new URL(url).openStream()) {
-                Bitmap bitmap = BitmapFactory.decodeStream(input);
-                ui.post(() -> {
-                    if (bitmap != null && app.player.currentSong() == song) {
-                        coverImage.setImageBitmap(bitmap);
-                        coverImage.setVisibility(View.VISIBLE);
-                        coverText.setVisibility(View.GONE);
-                    }
-                });
-            } catch (Exception ignored) {
-            }
+        int side = coverImage.getWidth() > 0 ? coverImage.getWidth() : dp(300);
+        coverRequest = MusicCoverLoader.load(song.imgUrl, side, bitmap -> {
+            if (bitmap == null || isDestroyed() || isFinishing() || app.player.currentSong() != song) return;
+            coverImage.setImageBitmap(bitmap);
+            coverImage.setVisibility(View.VISIBLE);
+            coverText.setVisibility(View.GONE);
         });
     }
 
@@ -2055,7 +2048,7 @@ public final class MusicPlayerActivity extends Activity implements MusicPlayer.C
     public void onProgressChanged(int cur, int total) {
         seekBar.setClimax(climaxStartMs, total);
         if (!seekTracking) {
-            seekBar.setProgress(total > 0 ? cur * 1000 / total : 0);
+            seekBar.setProgress(PlaybackProgress.progress(cur, total));
             currentTimeText.setText(formatMs(cur));
         }
         totalTimeText.setText(formatMs(total));

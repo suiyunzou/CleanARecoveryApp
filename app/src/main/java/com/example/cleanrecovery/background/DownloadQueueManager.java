@@ -8,7 +8,7 @@ import androidx.annotation.NonNull;
 import java.io.File;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.List;
+import java.io.IOException;
 import java.util.Map;
 import java.util.PriorityQueue;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -34,6 +34,7 @@ public final class DownloadQueueManager {
 
     private final PriorityQueue<DownloadTask> queue = new PriorityQueue<>();
     private final Map<String, DownloadTask> taskMap = new HashMap<>();
+    private final java.util.ArrayDeque<DownloadTask> cleanup = new java.util.ArrayDeque<>();
     private final Object lock = new Object();
     private volatile DownloadTask currentTask;
     private volatile boolean running = false;
@@ -59,6 +60,14 @@ public final class DownloadQueueManager {
         /** 用户在「新建下载」里指定的文件名（可空；空则按页面标题/URL 推导）。 */
         public volatile String fileName;
         public int retryCount = 0;
+        public String directory;
+        String checkpoint;
+        volatile boolean cancelled, paused, noRetry;
+        volatile Runnable abort;
+
+        void checkActive() throws IOException {
+            if (cancelled || paused || Thread.currentThread().isInterrupted()) throw new IOException("传输已停止");
+        }
         public volatile TaskStatus status = TaskStatus.PENDING;
         public volatile String errorMessage;
         public volatile String resultPath;
@@ -66,7 +75,7 @@ public final class DownloadQueueManager {
         public volatile long fileSize;
 
         public enum TaskStatus {
-            PENDING, RUNNING, COMPLETED, FAILED, CANCELLED
+            PENDING, RUNNING, COMPLETED, FAILED, CANCELLED, PAUSED
         }
 
         DownloadTask(int id, String url, String mimeType, String pageUrl,
@@ -101,7 +110,7 @@ public final class DownloadQueueManager {
 
         @Override
         public String toString() {
-            return "Task#" + id + "[" + status + "] " + url.substring(0, Math.min(50, url.length()));
+            return "Task#" + id + "[" + status + "]";
         }
     }
 
@@ -113,7 +122,8 @@ public final class DownloadQueueManager {
          * @param task 任务
          * @return 下载的文件，null 表示失败
          */
-        File executeTask(DownloadTask task);
+        File executeTask(DownloadTask task) throws Exception;
+        default void idle() {}
     }
 
     private DownloadQueueManager() {
@@ -131,20 +141,7 @@ public final class DownloadQueueManager {
         return instance;
     }
 
-    /**
-     * P0 A2：初始化数据库并恢复未完成任务。
-     *
-     * <p>由 {@link BackgroundDownloadService#onCreate} 调用，确保服务被系统杀死重启后
-     * 能从 SQLite 中恢复未完成的下载任务。该方法<b>幂等</b>，多次调用安全。</p>
-     *
-     * <p>恢复策略：</p>
-     * <ol>
-     *   <li>查询 status ∈ {PENDING, RUNNING} 的任务</li>
-     *   <li>RUNNING 任务重置为 PENDING（上次执行被中断）</li>
-     *   <li>恢复 taskIdGenerator 为数据库中最大 ID</li>
-     *   <li>重新入队恢复的任务（不写回 DB，避免重复 INSERT）</li>
-     * </ol>
-     */
+    /** Database startup never schedules a request without an explicit user action. */
     public void init(Context context) {
         if (initialized) return;
         synchronized (lock) {
@@ -157,22 +154,40 @@ public final class DownloadQueueManager {
                 taskIdGenerator.set(maxId);
             }
 
-            // 查询并恢复未完成任务
-            List<DownloadTask> restorable = dbHelper.getRestorableTasks();
-            if (!restorable.isEmpty()) {
-                for (DownloadTask task : restorable) {
-                    if (!taskMap.containsKey(task.url)) {
-                        taskMap.put(task.url, task);
-                        queue.add(task);
-                        Log.i(TAG, "恢复任务#" + task.id + " " + task);
-                    }
-                }
-                Log.i(TAG, "从数据库恢复 " + restorable.size() + " 个未完成任务");
-                startProcessing();
-            } else {
-                Log.i(TAG, "数据库无未完成任务");
-            }
+            // Previous transfers stay paused. Only resume(id) can put them back on the wire.
             initialized = true;
+        }
+    }
+
+    private Thread worker;
+
+    boolean detachIfIdle(TaskExecutor expected) {
+        synchronized (lock) {
+            if (executor != expected || running || !queue.isEmpty()) return false;
+            executor = null;
+            return true;
+        }
+    }
+
+    void startDenied(TaskExecutor owner) {
+        synchronized (lock) {
+            if (executor != null && executor != owner) return;
+            executor = owner;
+            suspend(owner);
+        }
+    }
+
+    void suspend(TaskExecutor expected) {
+        synchronized (lock) {
+            if (executor != expected) return;
+            executor = null;
+            for (DownloadTask task : queue) {
+                task.paused = true;
+                finishStopped(task);
+                taskMap.remove(task.url);
+            }
+            queue.clear();
+            if (currentTask != null) requestStop(currentTask, true);
         }
     }
 
@@ -204,54 +219,62 @@ public final class DownloadQueueManager {
      */
     public int enqueue(String url, String mimeType, String pageUrl, String pageTitle,
                        String fileName) {
-        return enqueue(url, mimeType, pageUrl, pageTitle, fileName, null, false);
+        return enqueue(url, mimeType, pageUrl, pageTitle, fileName, null, false, null);
     }
 
     /** 浏览器显式下载：保存请求头，并按原资源字节下载（包含清单文件）。 */
     public int enqueue(String url, String mimeType, String pageUrl, String pageTitle,
                        String fileName, Map<String, String> requestHeaders) {
-        return enqueue(url, mimeType, pageUrl, pageTitle, fileName, requestHeaders, true);
+        return enqueue(url, mimeType, pageUrl, pageTitle, fileName, requestHeaders, true, null);
+    }
+
+    public int enqueue(String url, String mimeType, String pageUrl, String pageTitle, String fileName,
+                       Map<String, String> headers, File directory) {
+        return enqueue(url, mimeType, pageUrl, pageTitle, fileName, headers, true, directory);
     }
 
     private int enqueue(String url, String mimeType, String pageUrl, String pageTitle,
-                        String fileName, Map<String, String> requestHeaders, boolean rawResource) {
-        if (url == null || url.isEmpty()) return -1;
-
-        final int taskId;
+                        String fileName, Map<String, String> requestHeaders, boolean rawResource, File directory) {
+        if (url == null || url.trim().isEmpty() || directory != null && !directory.isAbsolute()) return -2;
         synchronized (lock) {
-            // 去重
-            if (taskMap.containsKey(url)) {
-                Log.d(TAG, "URL已在队列中，跳过: " + url.substring(0, Math.min(50, url.length())));
-                return -1;
-            }
-
-            // 计算优先级
-            int priority = calculatePriority(url, mimeType);
-
-            DownloadTask task = new DownloadTask(
-                    taskIdGenerator.incrementAndGet(), url, mimeType, pageUrl, pageTitle,
-                    priority, requestHeaders, rawResource);
-            taskId = task.id;
-            task.fileName = (fileName == null || fileName.trim().isEmpty()) ? null : fileName.trim();
-            taskMap.put(url, task);
-            queue.add(task);
-
-            // P0 A2：持久化到 SQLite（init 未调用则跳过，退化为无持久化模式）
-            if (dbHelper != null) {
-                try {
-                    dbHelper.insertTask(task);
-                } catch (Exception e) {
-                    Log.w(TAG, "持久化任务失败（不影响内存队列）: " + e.getMessage());
+            if (taskMap.containsKey(url)) return -1;
+            try {
+                if (dbHelper != null && dbHelper.hasActiveUrl(url)) return -1;
+                DownloadTask task = new DownloadTask(dbHelper == null ? taskIdGenerator.incrementAndGet() : 0,
+                        url, mimeType, pageUrl, pageTitle, calculatePriority(url, mimeType), requestHeaders, rawResource);
+                task.fileName = fileName == null || fileName.trim().isEmpty() ? null : fileName.trim();
+                task.directory = directory == null ? null : directory.getAbsolutePath();
+                if (dbHelper != null) {
+                    long id = dbHelper.insertTask(task);
+                    if (id <= 0 || id > Integer.MAX_VALUE) return -2;
+                    task = new DownloadTask((int) id, url, mimeType, pageUrl, pageTitle, task.priority, requestHeaders, rawResource);
+                    task.fileName = fileName == null || fileName.trim().isEmpty() ? null : fileName.trim();
+                    task.directory = directory == null ? null : directory.getAbsolutePath();
                 }
-            }
-
-            Log.i(TAG, "入队任务#" + task.id + " 优先级=" + priority + " URL="
-                    + url.substring(0, Math.min(60, url.length())));
+                add(task);
+                return task.id;
+            } catch (RuntimeException failure) { return -2; }
         }
+    }
 
-        // 触发执行
+    public boolean resume(int id) {
+        synchronized (lock) {
+            if (dbHelper == null) return false;
+            try {
+                DownloadTask task = dbHelper.forResume(id);
+                if (task == null || taskMap.containsKey(task.url) || dbHelper.hasActiveUrl(task.url)) return false;
+                task.status = DownloadTask.TaskStatus.PENDING;
+                if (!dbHelper.claim(task)) return false;
+                add(task);
+                return true;
+            } catch (RuntimeException unavailable) { return false; }
+        }
+    }
+
+    private void add(DownloadTask task) {
+        taskMap.put(task.url, task);
+        queue.add(task);
         startProcessing();
-        return taskId;
     }
 
     /** 计算任务优先级（数值越大优先级越高）。 */
@@ -277,7 +300,7 @@ public final class DownloadQueueManager {
     /** 启动队列处理。 */
     private void startProcessing() {
         synchronized (lock) {
-            if (running || executor == null || queue.isEmpty()) return;
+            if (running || cleanup.isEmpty() && (executor == null || queue.isEmpty())) return;
             running = true;
             Thread thread = new Thread(this::processQueue, "BgDownloadQueue");
             thread.setDaemon(true);
@@ -285,115 +308,160 @@ public final class DownloadQueueManager {
         }
     }
 
-    /** 处理队列。 */
     private void processQueue() {
-        Log.i(TAG, "队列处理线程启动");
+        TaskExecutor drained;
         while (true) {
             DownloadTask task;
-            TaskExecutor taskExecutor;
+            TaskExecutor owner;
             synchronized (lock) {
-                if (executor == null || queue.isEmpty()) {
+                if (!cleanup.isEmpty()) {
+                    task = cleanup.removeFirst();
+                    owner = null;
+                } else if (executor == null || queue.isEmpty()) {
                     running = false;
-                    Log.i(TAG, "队列处理线程结束");
-                    return;
+                    worker = null;
+                    drained = executor;
+                    break;
+                } else {
+                    task = queue.poll();
+                    owner = executor;
+                    currentTask = task;
+                    worker = Thread.currentThread();
                 }
-                task = queue.poll();
-                taskExecutor = executor;
-                currentTask = task;
             }
-            processTask(task, taskExecutor);
-            currentTask = null;
+            if (owner == null) {
+                BrowserTransfer.discardQueued(task);
+                continue;
+            }
+            try {
+                processTask(task, owner);
+            } catch (RuntimeException | LinkageError unexpected) {
+                task.status = DownloadTask.TaskStatus.FAILED;
+                task.errorMessage = "执行任务失败，请检查可用空间和下载服务";
+                persistStatus(task);
+            } finally {
+                synchronized (lock) {
+                    taskMap.remove(task.url);
+                    currentTask = null;
+                    Thread.interrupted();
+                }
+            }
         }
+        if (drained != null) drained.idle();
     }
 
-    /** 处理单个任务（含重试逻辑）。 */
-    private void processTask(DownloadTask task, TaskExecutor taskExecutor) {
-        Log.i(TAG, "开始处理 " + task);
-
-        while (task.retryCount <= MAX_RETRY) {
+    private void processTask(DownloadTask task, TaskExecutor owner) {
+        for (;;) {
+            if (task.cancelled || task.paused) { finishStopped(task); return; }
             task.status = DownloadTask.TaskStatus.RUNNING;
-            persistStatus(task);
+            if (!persistStatus(task)) {
+                task.status = DownloadTask.TaskStatus.FAILED;
+                task.errorMessage = "无法记录任务，请检查可用空间";
+                persistStatus(task);
+                return;
+            }
             try {
-                File result = taskExecutor.executeTask(task);
-                if (result != null && result.exists() && result.length() > 0) {
+                task.checkActive();
+                File result = owner.executeTask(task);
+                if (result != null && result.isFile() && result.canRead() && result.length() > 0) {
+                    // A stop can race the final move. A verified publication always wins.
                     task.resultPath = result.getAbsolutePath();
                     task.fileSize = result.length();
                     task.status = DownloadTask.TaskStatus.COMPLETED;
-                    // P0 A2：持久化完成结果（路径+大小+哈希+状态）
-                    persistResult(task);
-                    Log.i(TAG, "任务完成 " + task + " -> " + result.getName()
-                            + " (" + result.length() + " bytes)");
+                    if (dbHelper != null && !dbHelper.complete(task)) {
+                        task.status = DownloadTask.TaskStatus.PAUSED;
+                        task.errorMessage = "文件已写入，请继续以核对结果";
+                        persistStatus(task);
+                    }
                     return;
                 }
-
-                task.errorMessage = "下载结果为空";
-            } catch (Exception e) {
-                task.errorMessage = e.getMessage();
-                Log.w(TAG, "任务异常 " + task + ": " + e.getMessage());
+                if (task.errorMessage == null) task.errorMessage = "未生成可读文件，请检查保存目录";
+            } catch (Exception failure) {
+                String message = failure.getMessage();
+                task.errorMessage = message == null ? "下载中断，请重试"
+                        : message.replaceAll("(?i)https?://\\S+", "[链接]");
             }
-
-            // 重试
+            if (task.cancelled || task.paused) { finishStopped(task); return; }
+            if (task.noRetry || task.retryCount >= MAX_RETRY) {
+                task.status = DownloadTask.TaskStatus.FAILED;
+                persistStatus(task);
+                return;
+            }
             task.retryCount++;
-            if (task.retryCount <= MAX_RETRY) {
-                long delay = RETRY_DELAYS_MS[Math.min(task.retryCount - 1, RETRY_DELAYS_MS.length - 1)];
-                Log.i(TAG, "任务重试 " + task.retryCount + "/" + MAX_RETRY
-                        + " 延迟 " + delay + "ms");
-                try {
-                    Thread.sleep(delay);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    task.status = DownloadTask.TaskStatus.FAILED;
-                    persistStatus(task);
-                    break;
-                }
+            task.status = DownloadTask.TaskStatus.PENDING;
+            if (!persistStatus(task)) {
+                task.status = DownloadTask.TaskStatus.FAILED;
+                task.errorMessage = "重试次数写入失败，已停止自动重试";
+                persistStatus(task);
+                return;
+            }
+            try {
+                Thread.sleep(RETRY_DELAYS_MS[task.retryCount - 1]);
+            } catch (InterruptedException stop) {
+                finishStopped(task);
+                return;
             }
         }
+    }
 
-        if (task.status != DownloadTask.TaskStatus.COMPLETED) {
-            task.status = DownloadTask.TaskStatus.FAILED;
-            persistStatus(task);
-            Log.w(TAG, "任务最终失败 " + task + ": " + task.errorMessage);
+    private void finishStopped(DownloadTask task) {
+        task.status = task.cancelled ? DownloadTask.TaskStatus.CANCELLED : DownloadTask.TaskStatus.PAUSED;
+        task.errorMessage = task.cancelled ? "已取消" : "任务已暂停，可继续";
+        if (!persistStatus(task) || !task.cancelled || task.checkpoint == null) return;
+        if (Thread.currentThread() == worker) BrowserTransfer.discardCancelled(task);
+        else synchronized (lock) {
+            cleanup.addLast(task);
+            startProcessing();
         }
+    }
 
-        // 失败任务从 map 中移除（允许重新入队）
+    private boolean persistStatus(DownloadTask task) {
+        if (dbHelper == null) return true;
+        try { return dbHelper.progressState(task); }
+        catch (RuntimeException unavailable) { return false; }
+    }
+
+    /** Acceptance is not completion. The worker owns the final transition out of RUNNING. */
+    public boolean cancel(int id) { return stop(id, false); }
+    public boolean pause(int id) { return stop(id, true); }
+
+    private boolean stop(int id, boolean pause) {
         synchronized (lock) {
-            if (task.status == DownloadTask.TaskStatus.FAILED) {
-                taskMap.remove(task.url);
+            if (currentTask != null && currentTask.id == id) {
+                requestStop(currentTask, pause);
+                return true;
             }
+            for (DownloadTask task : queue) {
+                if (task.id != id) continue;
+                if (pause) task.paused = true;
+                else task.cancelled = true;
+                queue.remove(task);
+                taskMap.remove(task.url);
+                finishStopped(task);
+                return true;
+            }
+            return !pause && dbHelper != null && dbHelper.cancelPaused(id);
         }
     }
 
-    /** P0 A2：持久化任务状态到 SQLite（init 未调用则跳过）。 */
-    private void persistStatus(DownloadTask task) {
-        if (dbHelper == null) return;
-        try {
-            dbHelper.updateStatus(task.id, task.status, task.errorMessage);
-        } catch (Exception e) {
-            Log.w(TAG, "持久化状态失败: " + e.getMessage());
-        }
+    private void requestStop(DownloadTask task, boolean pause) {
+        if (pause) task.paused = true;
+        else task.cancelled = true;
+        if (worker != null) worker.interrupt();
+        Runnable abort = task.abort;
+        if (abort != null) new Thread(abort, "BgDownloadStop").start();
     }
 
-    /** P0 A2：持久化完成结果到 SQLite（init 未调用则跳过）。 */
-    private void persistResult(DownloadTask task) {
-        if (dbHelper == null) return;
-        try {
-            dbHelper.updateResult(task.id, task.resultPath, task.fileSize, task.fileHash);
-        } catch (Exception e) {
-            Log.w(TAG, "持久化结果失败: " + e.getMessage());
-        }
-    }
-
-    /** 取消所有任务。 */
     public void cancelAll() {
         synchronized (lock) {
+            if (currentTask != null) requestStop(currentTask, false);
             for (DownloadTask task : queue) {
-                task.status = DownloadTask.TaskStatus.CANCELLED;
-                persistStatus(task);
+                task.cancelled = true;
+                finishStopped(task);
+                taskMap.remove(task.url);
             }
             queue.clear();
-            taskMap.clear();
         }
-        Log.i(TAG, "已取消所有任务");
     }
 
     /** 获取队列状态。 */

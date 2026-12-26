@@ -22,7 +22,7 @@ public final class JpegKnownBlobCarverAlgorithmTest {
     public void carvesEmbeddedJpegFromOpaqueBlob() throws IOException {
         File root = createTempDir("blob-carve");
         // 64KB+ container whose extension is not a standalone media type, with a
-        // minimal JPEG (SOI..EOI) embedded near the end.
+        // encoded JPEG embedded near the end.
         writeBlobWithJpeg(new File(root, "cache_store.dat"), 64 * 1024 + 16);
 
         List<RecoveryCandidate> candidates = runScan(root);
@@ -85,11 +85,8 @@ public final class JpegKnownBlobCarverAlgorithmTest {
 
     private static void writeBlobWithJpeg(File file, int totalSize) throws IOException {
         byte[] data = new byte[totalSize];
-        // ...zeros... FF D8 FF D9 near the end (minimal valid JPEG).
-        data[totalSize - 6] = (byte) 0xFF;
-        data[totalSize - 5] = (byte) 0xD8;
-        data[totalSize - 4] = (byte) 0xFF;
-        data[totalSize - 3] = (byte) 0xD9;
+        byte[] jpeg = com.example.cleanrecovery.experiment.jpeg.JpegFixture.image(0x1199ff);
+        System.arraycopy(jpeg, 0, data, totalSize - jpeg.length - 2, jpeg.length);
         try (FileOutputStream out = new FileOutputStream(file)) {
             out.write(data);
         }

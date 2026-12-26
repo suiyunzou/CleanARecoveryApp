@@ -60,14 +60,6 @@
     <color name="via_dark_surface">#FF1C1B1D</color>
     <color name="via_text_light">#FFF0F0F0</color>
     <color name="via_grid_item_bg">#FFF5F5F5</color>
-    <color name="via_proxy_on">#FFD64146</color>
-    <color name="via_proxy_off">#FF9F9F9F</color>
-
-    <!-- 代理节点延迟配色（FlClash 风格：绿/橙/红/灰） -->
-    <color name="proxy_latency_good">#1F9D55</color>
-    <color name="proxy_latency_mid">#E08A00</color>
-    <color name="proxy_latency_bad">#D64545</color>
-    <color name="proxy_latency_idle">#8A9894</color>
     <color name="music_progress_blue">#41A2EE</color>
     <color name="music_track_gray">#D3DAD7</color>
 </resources>

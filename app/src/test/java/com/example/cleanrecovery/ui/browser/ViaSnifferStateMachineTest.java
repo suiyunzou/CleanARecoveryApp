@@ -267,6 +267,103 @@ public class ViaSnifferStateMachineTest {
                 sniffer.mediaUrls(9));
     }
 
+    @Test
+    public void manifestSurvivesSegmentTrafficWithoutChangingViaLog() {
+        ViaSnifferStateMachine sniffer = new ViaSnifferStateMachine();
+        sniffer.onPageStarted(1, 10, "https://example.org/watch");
+        String playlist = "https://cdn.example/hls/master.m3u8?quality=high";
+        sniffer.onRequest(1, 10, playlist, false, null);
+        assertTrue(sniffer.videoCandidates(1).isEmpty());
+        sniffer.onPageCommitVisible(1, 10);
+        sniffer.onRequest(1, 10, playlist, false, null);
+        for (int i = 0; i < 96; i++) {
+            sniffer.onRequest(1, 10, "https://cdn.example/segment" + i + ".mp4", false, null);
+        }
+        assertEquals(64, sniffer.candidates(1).size());
+        assertEquals(64, sniffer.mediaUrls(1).size());
+        assertEquals(1, sniffer.videoCandidates(1).size());
+        assertEquals(playlist, sniffer.videoCandidates(1).get(0).url());
+        sniffer.clearVideoCandidates(1);
+        assertTrue(sniffer.videoCandidates(1).isEmpty());
+        assertEquals(64, sniffer.candidates(1).size());
+        assertTrue(sniffer.shouldShowButton(1));
+    }
+
+    @Test
+    public void videoWindowIsDistinctAndBoundToTheCommittedDocument() {
+        ViaSnifferStateMachine sniffer = new ViaSnifferStateMachine();
+        startAndCommit(sniffer, 3, 30, "https://example.org/watch");
+        String root = "https://cdn.example/video";
+        for (int i = 0; i < 14; i++) sniffer.onRequest(3, 30, root + i + ".webm", false, null);
+        sniffer.onRequest(3, 30, root + "2.webm", false, null);
+        List<ViaSnifferStateMachine.Candidate> retained = sniffer.videoCandidates(3);
+        assertEquals(12, retained.size());
+        assertEquals(root + "3.webm", retained.get(0).url());
+        assertEquals(root + "2.webm", retained.get(11).url());
+
+        startAndCommit(sniffer, 3, 31, "https://example.org/second");
+        sniffer.onRequest(3, 30, root + "stale.mpd", false, null);
+        assertTrue(sniffer.videoCandidates(3).isEmpty());
+        sniffer.onRequest(3, 31, root + "new.mpd", false, null);
+        sniffer.activatePage(3, 30);
+        assertEquals(retained, sniffer.videoCandidates(3));
+        sniffer.clear(3);
+        assertTrue(sniffer.videoCandidates(3).isEmpty());
+        assertEquals(12, retained.size());
+        sniffer.activatePage(3, 31);
+        assertEquals(1, sniffer.videoCandidates(3).size());
+        startAndCommit(sniffer, 3, 31, "https://example.org/third");
+        assertTrue(sniffer.videoCandidates(3).isEmpty());
+        sniffer.onRequest(3, 31, root + "new.mp4", false, null);
+        sniffer.removePage(3, 31);
+        assertTrue(sniffer.videoCandidates(3).isEmpty());
+        sniffer.removeTab(3);
+        assertTrue(sniffer.videoCandidates(3).isEmpty());
+    }
+
+    @Test
+    public void explicitMediaOnlyAndLateBlocksRevokeTheCandidate() {
+        ViaSnifferStateMachine sniffer = new ViaSnifferStateMachine();
+        startAndCommit(sniffer, 1, 10, "https://example.org/watch");
+        String url = "https://cdn.example/movie.mp4";
+        sniffer.onRequest(1, 10, "https://cdn.example/stream", false, Collections.singletonMap("Range", "bytes=0-"));
+        sniffer.onRequest(1, 10, url, true, null);
+        sniffer.onRequest(1, 10, url, false, Collections.singletonMap("authorization", ""));
+        sniffer.onRequest(1, 10, "https://ads.example/clip.mp4", false, null);
+        sniffer.onRequest(1, 10, "https://cdn.example/init.mp4", false, null);
+        assertTrue(sniffer.videoCandidates(1).isEmpty());
+        assertEquals(5, sniffer.candidates(1).size());
+        sniffer.onRequest(1, 10, url, false, Collections.singletonMap("Range", "bytes=0-"));
+        assertEquals(1, sniffer.videoCandidates(1).size());
+        sniffer.onRequest(1, 10, url, true, null);
+        assertTrue(sniffer.videoCandidates(1).isEmpty());
+        assertEquals(7, sniffer.candidates(1).size());
+    }
+
+    @Test
+    public void sourcePolicyRequiresPublicAddressesAndRejectsPiecesAndCredentials() {
+        assertTrue(ViaSnifferStateMachine.publicPageUrl("https://example.org/watch.html"));
+        assertFalse(ViaSnifferStateMachine.publicVideoUrl("https://example.org/watch.html", true));
+        assertTrue(ViaSnifferStateMachine.publicVideoUrl("https://cdn.example/media?id=12", true));
+        assertFalse(ViaSnifferStateMachine.publicVideoUrl("https://cdn.example/media?id=12", false));
+        assertTrue(ViaSnifferStateMachine.publicVideoUrl("http://cdn.example/stream.M3U8?q=hd", false));
+        assertTrue(ViaSnifferStateMachine.publicVideoUrl("https://cdn.example/manifest.mpd", false));
+        assertTrue(ViaSnifferStateMachine.publicVideoUrl("https://cdn.example/video.mp4", false));
+        for (String unsafe : new String[]{"http://localhost/movie.mp4", "http://127.0.0.1/movie.mp4",
+                "http://[::1]/movie.mp4", "http://10.0.0.1/movie.mp4", "http://router.local/movie.mp4",
+                "https://user@example.org/movie.mp4", "https://example.org/movie.mp4?%73ession_id=1",
+                "https://example.org/movie.mp4?access_token=1", "https://example.org/private/movie.mp4",
+                "blob:https://example.org/movie.mp4", "file:///video.mp4", "https://ads.example/movie.mp4",
+                "https://cdn.example/preroll/movie.mp4", "https://cdn.example/encrypted/manifest.mpd"}) {
+            assertFalse(ViaSnifferStateMachine.publicPageUrl(unsafe));
+            assertFalse(ViaSnifferStateMachine.publicVideoUrl(unsafe, true));
+        }
+        for (String piece : new String[]{"video.m4s", "movie.ts", "frag-23.mp4", "init-stream0.mp4",
+                "segment001.mp4", "movie.mp4?range=1-500", "audio.m4a", "chunk_8"}) {
+            assertFalse(ViaSnifferStateMachine.publicVideoUrl("https://cdn.example/" + piece, true));
+        }
+    }
+
     private static void startAndCommit(
             ViaSnifferStateMachine sniffer,
             int tabId,

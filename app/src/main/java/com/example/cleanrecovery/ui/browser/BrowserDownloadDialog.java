@@ -191,7 +191,7 @@ public final class BrowserDownloadDialog extends Dialog {
                 String cookie = CookieManager.getInstance().getCookie(url);
                 if (cookie != null) headers.put("Cookie", cookie);
                 JSONObject result = BrowserScriptHttp.request(new JSONObject().put("url", url).put("method", "HEAD")
-                        .put("timeout", 15000).put("headers", headers), BrowserScriptHttp.currentProxy());
+                        .put("timeout", 15000).put("headers", headers));
                 if (result.optInt("status") != 200) return;
                 Map<String, String> responseHeaders = new LinkedHashMap<>();
                 for (String line : result.optString("responseHeaders").split("\r?\n")) {

@@ -6,14 +6,18 @@ import java.util.Collections;
 import java.util.List;
 
 public final class RecoveryState {
-    private static final int MAX_ITEMS = 50_000;
+    static final int MAX_ITEMS = 50_000;
 
     public enum FilterMode {
         ALL,
         /** Data verified on device — restore or copy will work. */
         RECOVERABLE,
         /** Index/metadata only — the bytes are gone from the device. */
-        INDEX_ONLY
+        INDEX_ONLY,
+        SYSTEM_TRASH,
+        FILES,
+        DERIVATIVES,
+        FRAGMENTS
     }
 
     private final ArrayList<RecoveryItem> allItems = new ArrayList<>();
@@ -26,6 +30,7 @@ public final class RecoveryState {
         allItems.clear();
         visibleItems.clear();
         deduper.clear();
+        currentFilter = FilterMode.ALL;
         typeFilter = null;
     }
 
@@ -138,7 +143,7 @@ public final class RecoveryState {
     public int getSelectedCount() {
         int selected = 0;
         for (RecoveryItem item : visibleItems) {
-            if (item.selected) {
+            if (item.recoverable && item.selected) {
                 selected++;
             }
         }
@@ -148,7 +153,7 @@ public final class RecoveryState {
     public List<RecoveryItem> getSelectedItems() {
         ArrayList<RecoveryItem> selected = new ArrayList<>();
         for (RecoveryItem item : visibleItems) {
-            if (item.selected) {
+            if (item.recoverable && item.selected) {
                 selected.add(item);
             }
         }
@@ -156,8 +161,8 @@ public final class RecoveryState {
     }
 
     public void setAllSelected(boolean selected) {
-        for (RecoveryItem item : visibleItems) {
-            if (item.recoverable) {
+        for (RecoveryItem item : selected ? visibleItems : allItems) {
+            if (!selected || item.recoverable) {
                 item.selected = selected;
             }
         }
@@ -191,14 +196,28 @@ public final class RecoveryState {
         return matchesStatusFilter(item, currentFilter);
     }
 
+    public static FilterMode evidence(RecoveryItem item) {
+        if (!item.recoverable) return FilterMode.INDEX_ONLY;
+        switch (item.sourceKind) {
+            case MEDIASTORE_TRASH:
+                return item.path != null && item.path.startsWith("content://") ? FilterMode.SYSTEM_TRASH : FilterMode.FILES;
+            case GENERIC_THUMBNAIL:
+            case OEM_GALLERY_CACHE:
+            case KNOWN_CACHE_BLOB:
+                return FilterMode.DERIVATIVES;
+            case CARVED_FROM_KNOWN_BLOB:
+            case OFFLINE_CARVE:
+                return FilterMode.FRAGMENTS;
+            default:
+                return FilterMode.FILES;
+        }
+    }
+
     private boolean matchesStatusFilter(RecoveryItem item, FilterMode filter) {
         if (filter == FilterMode.RECOVERABLE) {
             return item.recoverable;
         }
-        if (filter == FilterMode.INDEX_ONLY) {
-            return !item.recoverable;
-        }
-        return true;
+        return filter == null || filter == FilterMode.ALL || evidence(item) == filter;
     }
 
     private void rebuildVisibleItems() {

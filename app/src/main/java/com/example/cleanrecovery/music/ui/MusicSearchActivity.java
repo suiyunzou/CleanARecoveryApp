@@ -52,6 +52,12 @@ public final class MusicSearchActivity extends Activity {
     private boolean isLoading = false;
     private boolean hasMore = true;
     private String currentKeyword = "";
+    private long queryId;
+    private final java.util.concurrent.ThreadPoolExecutor searches = new java.util.concurrent.ThreadPoolExecutor(
+            2, 2, 20, java.util.concurrent.TimeUnit.SECONDS, new java.util.concurrent.ArrayBlockingQueue<>(1));
+    private final java.util.concurrent.ExecutorService playlists = Executors.newSingleThreadExecutor();
+    private java.util.concurrent.Future<?> activeQuery;
+    private final Runnable submitQuery = () -> performSearch(currentKeyword, 1);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -97,8 +103,7 @@ public final class MusicSearchActivity extends Activity {
             String kw = input.getText().toString().trim();
             if (kw.length() >= 2) {
                 addHistory(kw);
-                currentKeyword = kw;
-                performSearch(kw, 1);
+                beginSearch(kw, true);
             }
             return true;
         });
@@ -106,12 +111,7 @@ public final class MusicSearchActivity extends Activity {
         input.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
-                // 输入为空时展示搜索历史，输入时隐藏
-                historyBox.setVisibility(s.length() == 0 ? View.VISIBLE : View.GONE);
-                if (s.length() >= 2) {
-                    currentKeyword = s.toString();
-                    performSearch(currentKeyword, 1);
-                }
+                beginSearch(s.toString().trim(), false);
             }
             @Override public void afterTextChanged(Editable s) {}
         });
@@ -130,19 +130,51 @@ public final class MusicSearchActivity extends Activity {
         });
     }
 
-    private void performSearch(String keyword, int page) {
-        if (isLoading) return;
-        isLoading = true;
+    private void beginSearch(String keyword, boolean immediate) {
+        ++queryId;
+        handler.removeCallbacks(submitQuery);
+        if (activeQuery != null) {
+            activeQuery.cancel(true);
+            searches.purge();
+        }
+        isLoading = false;
+        currentKeyword = keyword;
+        currentPage = 1;
+        hasMore = false;
+        historyBox.setVisibility(View.GONE);
+        empty.setVisibility(View.GONE);
+        items.clear();
+        adapter.notifyDataSetChanged();
+        results.setVisibility(View.GONE);
+        if (keyword.isEmpty()) renderHistory();
+        if (keyword.length() >= 2) {
+            if (immediate) submitQuery.run();
+            else handler.postDelayed(submitQuery, 180);
+        }
+    }
 
-        Executors.newSingleThreadExecutor().execute(() -> {
+    @Override protected void onDestroy() {
+        queryId++;
+        handler.removeCallbacksAndMessages(null);
+        searches.shutdownNow();
+        playlists.shutdown();
+        super.onDestroy();
+    }
+
+    private void performSearch(String keyword, int page) {
+        if (isLoading || !currentKeyword.equals(keyword) || keyword.length() < 2 || isDestroyed()) return;
+        isLoading = true;
+        long id = queryId;
+        activeQuery = searches.submit(() -> {
             try {
                 List<SongInfo> found = app.dataSource.search(keyword, page);
                 handler.post(() -> {
+                    if (id != queryId || isFinishing() || isDestroyed()) return;
                     isLoading = false;
                     if (page == 1) {
                         items.clear();
                     }
-                    if (found.isEmpty()) {
+                    if (found == null || found.isEmpty()) {
                         hasMore = false;
                     } else {
                         items.addAll(found);
@@ -156,6 +188,7 @@ public final class MusicSearchActivity extends Activity {
                 });
             } catch (Exception e) {
                 handler.post(() -> {
+                    if (id != queryId || isFinishing() || isDestroyed()) return;
                     isLoading = false;
                     GlassToast.makeText(this, getString(R.string.music_search_failed, e.getMessage()), GlassToast.LENGTH_SHORT).show();
                 });
@@ -294,12 +327,13 @@ public final class MusicSearchActivity extends Activity {
         } else {
             final TextView loading = statusRow(getString(R.string.music_remote_loading));
             list.addView(loading);
-            Executors.newSingleThreadExecutor().execute(() -> {
+            playlists.execute(() -> {
                 try {
                     app.refreshDataSourceAuth();
                     List<com.example.cleanrecovery.music.data.RemotePlaylist> remote =
                             app.dataSource.getAllUserPlaylists(30);
                     runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed() || !dialog.isShowing()) return;
                         loading.setVisibility(View.GONE);
                         for (com.example.cleanrecovery.music.data.RemotePlaylist playlist : remote) {
                             list.addView(playlistRow(playlist.name,
@@ -310,6 +344,7 @@ public final class MusicSearchActivity extends Activity {
                     });
                 } catch (Exception exception) {
                     runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed() || !dialog.isShowing()) return;
                         loading.setVisibility(View.GONE);
                         list.addView(statusRow(getString(R.string.music_remote_load_failed)));
                         capSheetScroll(scroll, list);
@@ -327,12 +362,13 @@ public final class MusicSearchActivity extends Activity {
 
     private void addToCloudPlaylist(android.app.Dialog dialog,
             com.example.cleanrecovery.music.data.RemotePlaylist playlist, SongInfo song) {
-        Executors.newSingleThreadExecutor().execute(() -> {
+        playlists.execute(() -> {
             try {
                 app.refreshDataSourceAuth();
                 app.dataSource.addSongsToUserPlaylist(playlist,
                         java.util.Collections.singletonList(song));
                 runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
                     dialog.dismiss();
                     GlassToast.makeText(this,
                             getString(R.string.music_added_to_playlist, playlist.name),

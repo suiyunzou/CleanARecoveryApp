@@ -1,0 +1,3 @@
+<resources>
+    <string name="music_existing_file_kept">已保留原有歌曲，暂不支持覆盖重下。</string>
+</resources>

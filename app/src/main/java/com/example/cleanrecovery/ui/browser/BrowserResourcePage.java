@@ -18,7 +18,7 @@ public final class BrowserResourcePage {
         StringBuilder rows = new StringBuilder();
         SimpleDateFormat time = new SimpleDateFormat("HH:mm:ss", Locale.getDefault());
         // Via takes the request window BEFORE filtering, retaining duplicates and newest-first order.
-        for (int i = requests.size() - 1, first = Math.max(0, requests.size() - 64); i >= first; i--) {
+        for (int i = requests.size() - 1, first = Math.max(0, requests.size() - ViaSnifferStateMachine.RESOURCE_WINDOW); i >= first; i--) {
             ViaSnifferStateMachine.Candidate entry = requests.get(i);
             if (!entry.mediaLike()) continue;
             String url = entry.url();

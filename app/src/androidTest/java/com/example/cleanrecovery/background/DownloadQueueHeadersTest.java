@@ -83,6 +83,27 @@ public class DownloadQueueHeadersTest {
         }
     }
 
+    @Test public void activeDuplicateIsRejectedAndCompletedUrlCanBeSavedAgain() throws Exception {
+        DownloadQueueManager queue = isolatedQueue();
+        File output = outputFile();
+        String url = "https://queue-fixture.invalid/again";
+        try {
+            int first = queue.enqueue(url, null, null, null);
+            assertTrue(first > 0);
+            assertEquals(-1, queue.enqueue(url, null, null, null));
+            queue.setExecutor(task -> output);
+            awaitIdle(queue);
+            assertTrue(queue.enqueue(url, null, null, null) > first);
+            awaitIdle(queue);
+            assertTrue(tasks(queue).isEmpty());
+        } finally {
+            queue.setExecutor(null);
+            queue.cancelAll();
+            awaitIdle(queue);
+            assertTrue(output.delete());
+        }
+    }
+
     @Test public void enqueueDuringAndAfterDrainHasOneWorkerAndNeverLosesWakeup() throws Exception {
         DownloadQueueManager queue = isolatedQueue();
         File output = outputFile();
@@ -155,19 +176,31 @@ public class DownloadQueueHeadersTest {
             helper.close();
             helper = new DownloadTaskDbHelper(context);
             DownloadQueueManager.DownloadTask restored = helper.getRestorableTasks().get(0);
-            assertEquals(headers(), restored.requestHeaders);
+            Map<String, String> durable = new HashMap<>();
+            durable.put("User-Agent", "Site UA/1.0");
+            durable.put("Referer", "https://source.invalid/watch");
+            assertEquals(durable, restored.requestHeaders);
             assertTrue(restored.rawResource);
             assertEquals("saved manifest.mpd", restored.fileName);
             assertEquals(2, restored.retryCount);
             assertEquals(DownloadQueueManager.DownloadTask.TaskStatus.PENDING, restored.status);
             DownloadQueueManager.DownloadTask history = helper.getAllTasks().get(0);
-            assertEquals(headers(), history.requestHeaders);
+            assertEquals(durable, history.requestHeaders);
             assertTrue(history.rawResource);
             assertEquals(DownloadQueueManager.DownloadTask.TaskStatus.RUNNING, history.status);
+            assertEquals(0, helper.deleteRow(41));
+            helper.pauseInterrupted();
+            assertEquals("PAUSED", helper.listRows().get(0).status);
+            assertEquals(2, helper.forResume(41).retryCount);
+            assertEquals(1, helper.deleteRow(41));
         } finally {
             helper.close();
             assertTrue(context.deleteDatabase("download_tasks.db"));
         }
+    }
+
+    @Test public void versionThreeSniffedManifestResumesAsRawResource() {
+        verifyUpgrade(3);
     }
 
     @Test public void versionTwoUpgradeKeepsHistoryProgressAndPendingTasks() {
@@ -186,7 +219,8 @@ public class DownloadQueueHeadersTest {
                     + "retry_count INTEGER DEFAULT 0, status TEXT NOT NULL DEFAULT 'PENDING',"
                     + "error_message TEXT, result_path TEXT, file_hash TEXT, file_size INTEGER DEFAULT 0,"
                     + "created_at INTEGER NOT NULL"
-                    + (version == 2 ? ", file_name TEXT, category TEXT, downloaded INTEGER DEFAULT 0, total_size INTEGER DEFAULT 0" : "")
+                    + (version >= 2 ? ", file_name TEXT, category TEXT, downloaded INTEGER DEFAULT 0, total_size INTEGER DEFAULT 0" : "")
+                    + (version >= 3 ? ", request_headers TEXT NOT NULL DEFAULT '{}', raw_resource INTEGER NOT NULL DEFAULT 0" : "")
                     + ")");
             db.execSQL("CREATE INDEX idx_tasks_status ON tasks(status)");
             for (int id = 1; id <= 3; id++) {
@@ -198,11 +232,26 @@ public class DownloadQueueHeadersTest {
                 row.put("page_title", "Existing " + id);
                 row.put("result_path", "/fixture/existing-" + id);
                 row.put("file_size", 321);
-                if (version == 2) {
+                if (version >= 2) {
                     row.put("file_name", "old-" + id + ".mp4");
                     row.put("category", "视频");
                     row.put("downloaded", 123);
                     row.put("total_size", 321);
+                }
+                if (version == 3 && id == 2) {
+                    row.put("page_title", "");
+                    row.put("file_name", "stream.mpd");
+                    row.put("url", "https://old-fixture.invalid/stream.mpd");
+                    row.putNull("result_path");
+                    row.put("retry_count", 2);
+                    row.put("raw_resource", 0);
+                }
+                if (version == 3 && id == 3) {
+                    row.put("page_title", "");
+                    row.put("file_name", "playlist.m3u8");
+                    row.put("url", "https://old-fixture.invalid/live.M3U8?quality=high#start");
+                    row.putNull("result_path");
+                    row.put("raw_resource", 0);
                 }
                 assertEquals(id, db.insertOrThrow("tasks", null, row));
             }
@@ -210,11 +259,25 @@ public class DownloadQueueHeadersTest {
         }
         DownloadTaskDbHelper helper = new DownloadTaskDbHelper(context);
         try {
-            assertEquals(3, helper.getWritableDatabase().getVersion());
+            assertEquals(4, helper.getWritableDatabase().getVersion());
             List<DownloadQueueManager.DownloadTask> all = helper.getAllTasks();
             assertEquals("upgrading request metadata must never rebuild existing downloads", 3, all.size());
             for (DownloadQueueManager.DownloadTask task : all) {
                 assertTrue(task.requestHeaders.isEmpty());
+                if (version == 3 && task.id == 2) {
+                    assertTrue(task.rawResource);
+                    assertEquals("stream.mpd", task.fileName);
+                    assertEquals(2, task.retryCount);
+                    continue;
+                }
+                if (version == 3 && task.id == 3) {
+                    assertEquals(DownloadQueueManager.DownloadTask.TaskStatus.PAUSED, task.status);
+                    assertFalse(task.rawResource);
+                    assertTrue(task.errorMessage.contains("另存清单"));
+                    assertFalse(helper.claim(task));
+                    assertFalse(helper.hasActiveUrl(task.url));
+                    continue;
+                }
                 assertFalse(task.rawResource);
                 assertEquals("Existing " + task.id, task.pageTitle);
                 assertEquals("/fixture/existing-" + task.id, task.resultPath);
@@ -224,12 +287,21 @@ public class DownloadQueueHeadersTest {
             assertEquals(DownloadQueueManager.DownloadTask.TaskStatus.COMPLETED, taskWithId(all, 1).status);
             assertEquals(DownloadQueueManager.DownloadTask.TaskStatus.RUNNING, taskWithId(all, 2).status);
             List<DownloadQueueManager.DownloadTask> pending = helper.getRestorableTasks();
-            assertEquals(2, pending.size());
+            assertEquals(version == 3 ? 1 : 2, pending.size());
             for (DownloadQueueManager.DownloadTask task : pending) {
                 assertTrue(task.id == 2 || task.id == 3);
                 assertEquals(DownloadQueueManager.DownloadTask.TaskStatus.PENDING, task.status);
             }
-            if (version == 2) for (DownloadTaskDbHelper.DownloadRow row : helper.listRows()) {
+            if (version == 3) {
+                helper.pauseInterrupted();
+                assertNull(helper.forResume(3));
+                DownloadQueueManager.DownloadTask resumed = helper.forResume(2);
+                assertTrue(resumed.rawResource);
+                assertEquals(2, resumed.retryCount);
+                assertEquals("stream.mpd", resumed.fileName);
+            }
+            if (version >= 2) for (DownloadTaskDbHelper.DownloadRow row : helper.listRows()) {
+                assertEquals(version == 3 && row.id == 3, row.needsHlsChoice);
                 assertEquals(123, row.downloaded);
                 assertEquals(321, row.totalSize);
                 assertEquals("视频", row.category);

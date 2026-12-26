@@ -7,8 +7,8 @@ import java.io.File;
 /**
  * FFmpeg/libav 后处理桥。
  *
- * <p>项目当前只打包了 libavcodec/libavformat/libavutil，没有 JNI 封装库和头文件。
- * 因此本类只负责检测共享库，真正合并先由 Android MediaMuxer 后备实现承担。</p>
+ * <p>旧 JNI 接口没有可用实现，默认不打包其独立共享库。这里只保留兼容探测；
+ * 本地合并使用 Android MediaMuxer，视频下载引擎另有自己的运行库。</p>
  */
 public final class FFmpegNative {
 
@@ -44,10 +44,7 @@ public final class FFmpegNative {
     }
 
     public static String unavailableReason() {
-        if (!ensureLibrariesLoaded()) {
-            return loadError != null ? loadError : "libav libraries unavailable";
-        }
-        return "libav JNI bridge not implemented";
+        return "libav JNI bridge not available";
     }
 
     public static boolean merge(File video, File audio, File output) {

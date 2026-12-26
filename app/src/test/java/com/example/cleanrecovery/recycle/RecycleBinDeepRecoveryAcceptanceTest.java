@@ -25,8 +25,8 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Acceptance script for recycle delete/restore plus deep carve after permanent delete.
- * Recycle stays isolated from RecoveryCopier; deep recovery only sees residual bytes.
+ * Isolated recycle-bin round trips and a synthetic raw-stream signature test.
+ * The artificial input below cannot measure recovery from a real device after deletion.
  */
 public final class RecycleBinDeepRecoveryAcceptanceTest {
 
@@ -59,7 +59,7 @@ public final class RecycleBinDeepRecoveryAcceptanceTest {
     }
 
     @Test
-    public void permanentDelete_thenSignatureCarveRecoversPayload() throws IOException {
+    public void syntheticStreamWithReinsertedPng_checksSignatureCarvingOnly() throws IOException {
         byte[] png = SignatureFixtures.png();
         File original = new File(workspace, "gone.png");
         Files.write(original.toPath(), png);
@@ -73,7 +73,7 @@ public final class RecycleBinDeepRecoveryAcceptanceTest {
         assertTrue(bin.listSync().isEmpty());
         assertFalse(original.exists());
 
-        // Simulate unallocated residual still holding the payload (post-unlink).
+        // Reinsert the original bytes into a synthetic stream. This checks only the carver.
         byte[] partition = SignatureFixtures.deletedLayout(png, 256);
         File staging = Files.createTempDirectory(workspace.toPath(), "stage").toFile();
         List<RecoveryCandidate> carved = new ArrayList<>();

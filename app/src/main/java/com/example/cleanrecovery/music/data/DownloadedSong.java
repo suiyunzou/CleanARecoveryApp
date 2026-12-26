@@ -12,6 +12,8 @@ public class DownloadedSong {
     public long sizeBytes;        // file size in bytes (0 while in progress)
     public long downloadedAt;     // epoch millis when the download finished
     public String imgUrl;
+    /** Verified local bytes. Absent for pre-upgrade entries. */
+    public String contentSha256;
 
     /** Human-readable size, e.g. "3.2 MB". */
     public String sizeFormatted() {

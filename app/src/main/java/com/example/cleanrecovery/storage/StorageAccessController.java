@@ -31,14 +31,31 @@ public final class StorageAccessController {
                 == PackageManager.PERMISSION_GRANTED;
     }
 
-    public void requestStorageAccess() {
+    public static boolean canExport(android.content.Context context) {
+        return hasStorageAccess(context) && (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                || context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                    == PackageManager.PERMISSION_GRANTED);
+    }
+
+    /** Both permission paths return through REQUEST_STORAGE. The caller rechecks the grant. */
+    public boolean requestStorageAccess() {
+        try {
+            launch();
+            return true;
+        } catch (android.content.ActivityNotFoundException | SecurityException failure) {
+            return false;
+        }
+    }
+
+    private void launch() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             try {
                 Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
                 intent.setData(Uri.parse("package:" + activity.getPackageName()));
-                activity.startActivity(intent);
-            } catch (Exception ignored) {
-                activity.startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                activity.startActivityForResult(intent, REQUEST_STORAGE);
+            } catch (android.content.ActivityNotFoundException | SecurityException unavailable) {
+                activity.startActivityForResult(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION),
+                        REQUEST_STORAGE);
             }
         } else {
             activity.requestPermissions(new String[]{

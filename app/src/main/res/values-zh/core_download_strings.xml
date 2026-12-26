@@ -1,0 +1,23 @@
+<resources>
+    <string name="core_download_title">视频下载</string>
+    <string name="core_download_back">返回</string>
+    <string name="core_download_engine">更新引擎</string>
+    <string name="core_download_links">每次最多可粘贴 20 条链接</string>
+    <string name="core_download_input">粘贴视频链接或分享文案</string>
+    <string name="core_download_paste">粘贴</string>
+    <string name="core_download_clear">清空</string>
+    <string name="core_download_folder">保存到</string>
+    <string name="core_download_resolve">解析链接</string>
+    <string name="core_download_start">下载所选</string>
+    <string name="core_download_retry">继续解析</string>
+    <string name="core_download_pause">暂停</string>
+    <string name="core_download_cancel">取消下载</string>
+    <string name="core_download_list">本批任务</string>
+    <string name="core_download_empty">暂无视频任务</string>
+    <string name="core_download_ready">点上箭头解析链接</string>
+    <string name="core_download_save_draft">保存为下一批草稿</string>
+    <string name="core_web_downloads">浏览器下载记录</string>
+    <string name="core_download_update_message">联网检查并更新 yt-dlp 下载引擎。</string>
+    <string name="core_download_to_batch">切回本批链接</string>
+    <string name="core_download_to_draft">查看草稿</string>
+</resources>

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="core_nav_home">恢复</string>
+    <string name="core_nav_music">音乐</string>
+    <string name="core_nav_browser">浏览</string>
+    <string name="core_nav_download">下载</string>
+    <string name="core_nav_settings">设置</string>
+    <string name="core_nav_open">切换功能</string>
+    <string name="core_nav_close">关闭侧栏</string>
+    <string name="core_nav_prefs">启动后打开</string>
+    <string name="core_nav_home_detail">文件恢复</string>
+    <string name="core_nav_browse_detail">浏览器</string>
+    <string name="core_nav_download_detail">视频下载</string>
+</resources>

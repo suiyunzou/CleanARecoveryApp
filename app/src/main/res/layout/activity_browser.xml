@@ -1,8 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- VIA 主布局（1:1 对齐 7.2.1 实测）：
-     顶栏 48dp 两态：主页态[🔍 主页 [-]]；浏览态[🔍 标题 ↻]
-     网站信息下拉卡 / 进度条 2dp 蓝 / 主页(Logo+胶囊搜索+快捷链接) / WebView
-     查找栏(贴底栏上方) / 嗅探面板 / 底栏 48dp 五键(< > ⌂ [n] ☰) -->
+<!-- 主页和普通网页共用浏览器工具栏，左侧入口打开应用抽屉。 -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
@@ -27,9 +24,15 @@
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
+            <ImageButton
+                android:id="@+id/core_nav_open"
+                style="@style/CoreDrawerIcon" />
+
             <ImageView
                 android:id="@+id/browser_search_toggle"
-                android:layout_width="48dp"
+                android:visibility="gone"
+                android:layout_width="0dp"
+                android:layout_weight="1"
                 android:layout_height="48dp"
                 android:background="@drawable/bg_via_toolbar_button"
                 android:contentDescription="@string/browser_url_hint"
@@ -42,29 +45,25 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:paddingHorizontal="4dp"
-                android:text="@string/via_home_title"
-                android:textColor="@color/via_text"
-                android:textSize="18sp" />
+                android:paddingStart="4dp"
+                android:paddingEnd="4dp"
+                android:singleLine="true"
+                android:ellipsize="end"
+                android:text="浏览器"
+                android:textStyle="bold"
+                android:textColor="@color/core_text"
+                android:textSize="24sp"
+                android:includeFontPadding="false" />
 
-            <ImageView
-                android:id="@+id/browser_hide_bar"
-                android:layout_width="48dp"
-                android:layout_height="48dp"
-                android:background="@drawable/bg_via_toolbar_button"
-                android:contentDescription="@string/via_menu_scan"
-                android:padding="13dp"
-                android:scaleType="centerInside"
-                android:src="@drawable/via_toolbar_scan" />
             <ImageView
                 android:id="@+id/browser_app_home"
                 android:layout_width="48dp"
                 android:layout_height="48dp"
                 android:background="@drawable/bg_via_toolbar_button"
-                android:contentDescription="返回应用主页"
-                android:padding="13dp"
+                android:contentDescription="@string/core_browser_download_center"
+                android:padding="12dp"
                 android:scaleType="centerInside"
-                android:src="@drawable/via_nav_home" />
+                android:src="@drawable/core_ic_download" />
         </LinearLayout>
 
         <!-- 浏览态 -->
@@ -75,6 +74,11 @@
             android:gravity="center_vertical"
             android:orientation="horizontal"
             android:visibility="gone">
+
+            <ImageButton
+                android:id="@+id/core_nav_open_page"
+                style="@style/CoreDrawerIcon"
+                android:visibility="gone" />
 
             <FrameLayout
                 android:layout_width="48dp"
@@ -330,75 +334,56 @@
         android:progressTint="@color/via_accent"
         android:visibility="gone" />
 
+    <LinearLayout
+        android:id="@+id/core_browser_handoff"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:background="@color/core_bg"
+        android:paddingHorizontal="16dp"
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/core_browser_return_candidate"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
+            android:layout_weight="1"
+            android:gravity="center_vertical"
+            android:text="将当前网址返回视频下载"
+            android:textColor="@color/core_accent"
+            android:textSize="16sp"
+            android:textStyle="bold"
+            android:background="?android:attr/selectableItemBackground"/>
+
+        <ImageButton
+            android:id="@+id/core_browser_video_sources"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:contentDescription="选择视频来源"
+            android:src="@drawable/ic_via_layers"
+            android:tint="@color/core_accent"
+            android:padding="11dp"
+            android:background="?android:attr/selectableItemBackgroundBorderless"/>
+
+        <ImageButton
+            android:id="@+id/core_browser_dismiss_handoff"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:contentDescription="结束本次下载关联"
+            android:src="@drawable/ic_close"
+            android:tint="@color/core_secondary"
+            android:padding="14dp"
+            android:background="?android:attr/selectableItemBackgroundBorderless"/>
+    </LinearLayout>
+
     <FrameLayout
         android:id="@+id/browser_web_container"
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_weight="1">
 
-        <ScrollView
-            android:id="@+id/browser_home_scroll"
-            android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            android:background="#F5F5F5"
-            android:fillViewport="true"
-            android:visibility="visible">
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:gravity="center_horizontal"
-                android:orientation="vertical"
-                android:paddingTop="196dp"
-                android:paddingBottom="24dp">
-
-                <ImageView
-                    android:id="@+id/browser_home_logo"
-                    android:layout_width="88dp"
-                    android:layout_height="88dp"
-                    android:contentDescription="@string/via_home_title"
-                    android:src="@drawable/ic_via_logo" />
-
-                <EditText
-                    android:id="@+id/browser_home_search"
-                    android:layout_width="match_parent"
-                    android:layout_height="46dp"
-                    android:layout_marginLeft="20dp"
-                    android:layout_marginTop="30dp"
-                    android:layout_marginRight="20dp"
-                    android:background="@drawable/bg_via_pill_search"
-                    android:imeOptions="actionGo|flagNoExtractUi|flagNoFullscreen"
-                    android:inputType="textUri|textNoSuggestions"
-                    android:maxLines="1"
-                    android:paddingHorizontal="20dp"
-                    android:textColor="@color/via_text"
-                    android:textColorHint="#B0B0B0"
-                    android:textSize="15sp" />
-
-                <!-- 隐身模式小提醒（真 Via kb 字符串：浏览将不会被记录） -->
-                <TextView
-                    android:id="@+id/browser_incognito_hint"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="10dp"
-                    android:gravity="center"
-                    android:paddingHorizontal="24dp"
-                    android:text="@string/via_incognito_hint"
-                    android:textColor="#FF999999"
-                    android:textSize="12sp"
-                    android:visibility="gone" />
-
-                <GridLayout
-                    android:id="@+id/browser_home_grid"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="36dp"
-                    android:columnCount="4"
-                    android:orientation="horizontal"
-                    android:paddingHorizontal="0dp"
-                    android:useDefaultMargins="false" />
-            </LinearLayout>
-        </ScrollView>
+        <include layout="@layout/browser_start_page" />
 
         <!-- 夜间模式主页蒙层（forceDark 只作用于 WebView，主页用蒙层暗化） -->
         <View
@@ -513,7 +498,7 @@
         </HorizontalScrollView>
     </LinearLayout>
 
-    <!-- 底栏 48dp：后 前 主页 标签 菜单 -->
+    <!-- 主页复用标签和菜单，浏览网页时按用户设置排列。 -->
     <LinearLayout
         android:id="@+id/browser_bottom_bar"
         android:layout_width="match_parent"
@@ -592,7 +577,7 @@
             android:contentDescription="@string/via_menu_button"
             android:padding="13dp"
             android:scaleType="centerInside"
-            android:src="@drawable/via_nav_menu" />
+            android:src="@drawable/ic_more_horiz" />
     </LinearLayout>
 
 </LinearLayout>

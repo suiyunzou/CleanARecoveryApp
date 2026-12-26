@@ -29,22 +29,20 @@ import android.widget.TextView;
 import com.example.cleanrecovery.ui.widget.GlassToast;
 
 import com.example.cleanrecovery.R;
-import com.example.cleanrecovery.proxy.ProxyActivity;
 import com.example.cleanrecovery.ui.browser.AdBlockRuleLoader;
 import com.example.cleanrecovery.ui.browser.AdSubscriptionManager;
 import com.example.cleanrecovery.ui.browser.BrowserDatabaseHelper;
 import com.example.cleanrecovery.ui.browser.BrowserPrefs;
 import com.example.cleanrecovery.ui.browser.BrowserActions;
-import com.example.cleanrecovery.ui.browser.BrowserWebdav;
 import com.example.cleanrecovery.ui.browser.BrowserWebdavSynchronizer;
 import com.example.cleanrecovery.ui.browser.BrowserBottomMenu;
 import com.example.cleanrecovery.ui.browser.BrowserBackupManager;
+import com.example.cleanrecovery.ui.browser.BrowserBackupFlow;
 import com.example.cleanrecovery.ui.browser.BrowserPasswordStore;
 import com.example.cleanrecovery.ui.browser.BrowserUserScripts;
 import com.example.cleanrecovery.ui.browser.BrowserAiClient;
 import com.example.cleanrecovery.ui.browser.BrowserAiPrompt;
 import com.example.cleanrecovery.ui.browser.BrowserCloudAccount;
-import com.example.cleanrecovery.ui.browser.BrowserCloudPayload;
 import com.example.cleanrecovery.ui.browser.SearchEngines;
 import com.example.cleanrecovery.ui.browser.ViaUi;
 import com.example.cleanrecovery.ui.widget.SystemUiHelper;
@@ -59,15 +57,15 @@ import java.io.OutputStream;
 /**
  * VIA 设置（1:1 对齐模拟器实测 VIA 7.2.1，见 .task/via-ref/）。
  *
- * <p>结构：设置 → 通用/定制/隐私/高级/脚本/关于；行几何=白底无分割线，
+ * <p>结构：设置 → 通用/隐私/高级/脚本；行几何=白底无分割线，
  * 单行 60dp、双行约 88dp、蓝色小节头；弹窗=圆角白卡（单选点选即生效、
  * 复选带取消/确定、滑杆即时生效）。</p>
  *
- * <p>本工程扩展：「高级」底部保留 Mihomo 代理入口。</p>
  */
 public final class BrowserSettingsActivity extends Activity {
 
     public static final String EXTRA_OPEN_CUSTOMIZER = "open_customizer";
+    public static final String EXTRA_OPEN_ADBLOCK = "open_adblock";
     public static final String EXTRA_OPEN_LONGPRESS = "open_longpress";
     public static final String EXTRA_OPEN_AI = "open_ai";
     public static final String EXTRA_OPEN_SCRIPTS = "open_scripts";
@@ -150,6 +148,7 @@ public final class BrowserSettingsActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (savedInstanceState != null) pendingExportMask = savedInstanceState.getInt("backup_export_mask", 0);
         prefs = new BrowserPrefs(this);
         applyAppLocale(this, prefs.language());
         applyOrientation();
@@ -262,6 +261,8 @@ public final class BrowserSettingsActivity extends Activity {
             }
         } else if (getIntent().getBooleanExtra(EXTRA_OPEN_AI, false)) {
             open(Page.AI);
+        } else if (getIntent().getBooleanExtra(EXTRA_OPEN_ADBLOCK, false)) {
+            open(Page.ADBLOCK);
         } else if (getIntent().getBooleanExtra(EXTRA_OPEN_LONGPRESS, false)) {
             open(Page.LONGPRESS);
         } else if (getIntent().getBooleanExtra(EXTRA_OPEN_CUSTOMIZER, false)) {
@@ -504,7 +505,6 @@ public final class BrowserSettingsActivity extends Activity {
     private void renderRoot() {
         titleView.setText("设置");
         addRow(navRow("通用", null, () -> open(Page.GENERAL)));
-        addRow(navRow("定制", null, () -> openHomeCustomize()));
         addRow(navRow("隐私", null, () -> open(Page.PRIVACY)));
         addRow(navRow("高级", null, () -> open(Page.ADVANCED)));
         addRow(navRow("脚本", null, () -> open(Page.SCRIPTS)));
@@ -546,10 +546,11 @@ public final class BrowserSettingsActivity extends Activity {
     private void renderSync() {
         titleView.setText("同步");
         addRightAction("WEBDAV", () -> open(Page.WEBDAV));
+        addRow(navRow("数据同步已暂停", "避免覆盖本地或云端数据", this::explainPausedSync));
         if (prefs.cloudLoggedIn()) {
             addRow(navRow(prefs.cloudUsername(), null, this::showCloudLogout));
-            addRow(navRow("从云端同步", null, this::cloudDownload));
-            addRow(navRow("上传到云端", null, this::cloudUpload));
+            addRow(navRow("从云端同步", "已暂停", this::explainPausedSync));
+            addRow(navRow("上传到云端", "已暂停", this::explainPausedSync));
             addRow(navRow("注销账号", "从服务器删除账号", this::showCloudDelete));
         } else {
             addRow(navRow("登录/注册", null, this::showCloudLogin));
@@ -620,38 +621,8 @@ public final class BrowserSettingsActivity extends Activity {
                 });
     }
 
-    private void cloudUpload() {
-        GlassToast.makeText(this, "云同步数据准备中…", GlassToast.LENGTH_SHORT).show();
-        // The payload protocol is shared with import/export so all selected browser data round-trips.
-        cloudTransfer(true);
-    }
-
-    private void cloudDownload() {
-        GlassToast.makeText(this, "正在从云端同步…", GlassToast.LENGTH_SHORT).show();
-        cloudTransfer(false);
-    }
-
-    private void cloudTransfer(boolean upload) {
-        new Thread(() -> {
-            try {
-                java.util.Map<String, String> data = new java.util.LinkedHashMap<>();
-                data.put("name", prefs.cloudUsername());
-                data.put("psw", prefs.cloudPasswordHash());
-                if (upload) {
-                    data.putAll(BrowserCloudPayload.create(this));
-                    BrowserCloudAccount.form(BrowserCloudAccount.updateEndpoint(prefs.syncServer()), data);
-                } else {
-                    String response = BrowserCloudAccount.request(
-                            BrowserCloudAccount.syncEndpoint(prefs.syncServer()),
-                            prefs.cloudUsername(), prefs.cloudPasswordHash());
-                    BrowserCloudPayload.restore(this, response);
-                }
-                runOnUiThread(() -> GlassToast.makeText(this, "同步成功", GlassToast.LENGTH_SHORT).show());
-            } catch (Exception e) {
-                runOnUiThread(() -> GlassToast.makeText(this,
-                        e.getMessage() == null ? "服务器异常" : e.getMessage(), GlassToast.LENGTH_LONG).show());
-            }
-        }, "via-cloud-sync").start();
+    private void explainPausedSync() {
+        GlassToast.makeText(this, BrowserWebdavSynchronizer.PAUSED_REASON, GlassToast.LENGTH_LONG).show();
     }
 
     private void cloudDelete() {
@@ -681,10 +652,10 @@ public final class BrowserSettingsActivity extends Activity {
         titleView.setText("同步");
         addRightAction("云同步", () -> { onBackPressed(); });
         addRow(navRow("WebDAV", prefs.webdavUrl().isEmpty() ? "无配置" : prefs.webdavUrl(), this::showWebdavDialog));
-        addRow(section("自动同步"));
-        addRow(toggleRow("自动同步", null, prefs.webdavAutoSync(), prefs::setWebdavAutoSync));
+        addRow(section("数据同步已暂停"));
+        addRow(navRow("自动同步", "避免覆盖本地或云端数据", this::explainPausedSync));
         addRow(navRow("同步的数据", webdavDataLabel(), this::showWebdavDataDialog));
-        addRow(navRow("手动同步", null, this::webdavSync));
+        addRow(navRow("手动同步", "已暂停", this::explainPausedSync));
     }
 
     private void showWebdavDialog() {
@@ -726,30 +697,6 @@ public final class BrowserSettingsActivity extends Activity {
             prefs.setWebdavSyncData(selected);
             render(Page.WEBDAV);
         });
-    }
-
-    private void webdavSync() {
-        if (!webdavReady()) return;
-        int mask = prefs.webdavSyncData();
-        if (mask == 0) {
-            GlassToast.makeText(this, "请选择同步的数据", GlassToast.LENGTH_SHORT).show();
-            return;
-        }
-        GlassToast.makeText(this, "同步中…", GlassToast.LENGTH_SHORT).show();
-        new Thread(() -> {
-            BrowserWebdav.Result result = BrowserWebdavSynchronizer.sync(this);
-            BrowserWebdav.Result finalResult = result;
-            runOnUiThread(() -> GlassToast.makeText(this, finalResult.ok ? "同步完成" : "同步失败：" + finalResult.body,
-                    GlassToast.LENGTH_LONG).show());
-        }, "webdav-sync").start();
-    }
-
-    private boolean webdavReady() {
-        if (prefs.webdavUrl().trim().isEmpty()) {
-            GlassToast.makeText(this, "请先配置 WEBDAV 账号", GlassToast.LENGTH_SHORT).show();
-            return false;
-        }
-        return true;
     }
 
     private void renderUa() {
@@ -2033,6 +1980,7 @@ public final class BrowserSettingsActivity extends Activity {
 
     @Override protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
+        out.putInt("backup_export_mask", pendingExportMask);
         if (current == Page.AI_PROVIDER_EDIT) captureAiProviderDraft();
         out.putBundle("ai_provider_draft", aiProviderDraft);
         out.putString("ai_prompt_id", editingAiPrompt == null ? null : editingAiPrompt.id);
@@ -2134,7 +2082,9 @@ public final class BrowserSettingsActivity extends Activity {
         addRightAction("更新", this::updateScripts);
         List<String> names = prefs.scriptNames();
         if (!names.isEmpty()) {
-            addRow(toggleRow("启用脚本", null, prefs.scriptsEnabled(), prefs::setScriptsEnabled));
+            boolean early = androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.DOCUMENT_START_SCRIPT);
+            addRow(toggleRow("启用脚本", early ? null : "当前网页内核不支持文档开始时注入，仅可在加载后执行脚本",
+                    prefs.scriptsEnabled(), prefs::setScriptsEnabled));
             addRow(section("脚本"));
         }
         for (final String name : names) {
@@ -2581,18 +2531,24 @@ public final class BrowserSettingsActivity extends Activity {
 
     // ================= 弹窗与动作 =================
 
+    private static final String[] CLEAR_LABELS = {
+            "网页缓存", "表单数据", "历史与搜索词", "关闭的标签页", "网页存储", "Cookies (所有网站登录状态)"
+    };
+    private static final String[] CLEAR_KEYS = {"cache", "form", "history", "closed_tabs", "web_storage", "cookies"};
+
     private void showClearDataDialog() {
-        String[] items = {"缓存", "表单数据", "历史", "关闭的标签页", "网页存储", "Cookies (登录状态)", "应用缓存"};
-        boolean[] checked = {true, true, true, false, false, false, false};
-        ViaUi.checkboxDialog(this, "清除数据", items, checked, flags -> {
-            clearSelectedData(flags);
-        });
+        boolean[] checked = {true, true, true, false, false, false};
+        ViaUi.checkboxDialog(this, "清除数据", CLEAR_LABELS, checked, this::clearSelectedData);
     }
 
     private void clearSelectedData(boolean[] flags) {
-        String[] keys = {"cache", "form", "history", "closed_tabs", "web_storage", "cookies", "app_cache"};
         java.util.Set<String> selected = new java.util.HashSet<>();
-        for (int i = 0; i < keys.length; i++) if (flags[i]) selected.add(keys[i]);
+        for (int i = 0; i < CLEAR_KEYS.length; i++) if (flags[i]) selected.add(CLEAR_KEYS[i]);
+        com.example.cleanrecovery.ui.browser.BrowserDataCleaner.confirmGlobalClear(this, selected,
+                () -> clearConfirmedData(selected));
+    }
+
+    private void clearConfirmedData(java.util.Set<String> selected) {
         try {
             com.example.cleanrecovery.ui.browser.BrowserDataCleaner.clear(this, selected,
                     java.util.Collections.emptyList(), () -> GlassToast.makeText(this, "已清除", GlassToast.LENGTH_SHORT).show());
@@ -2602,15 +2558,16 @@ public final class BrowserSettingsActivity extends Activity {
     }
 
     private void showExitClearDialog() {
-        String[] items = {"缓存", "表单数据", "历史", "关闭的标签页", "网页存储", "Cookies (登录状态)", "应用缓存"};
-        String[] keys = {"cache", "form", "history", "closed_tabs", "web_storage", "cookies", "app_cache"};
         java.util.Set<String> saved = prefs.exitClearFlags();
-        boolean[] checked = new boolean[items.length];
-        for (int i = 0; i < keys.length; i++) checked[i] = saved.contains(keys[i]);
-        ViaUi.checkboxDialog(this, "退出时清除数据", items, checked, flags -> {
+        // Only the first four actions are safe without a per-use confirmation.
+        String[] automatic = java.util.Arrays.copyOf(CLEAR_LABELS, 4);
+        boolean[] checked = new boolean[automatic.length];
+        for (int i = 0; i < checked.length; i++) checked[i] = saved.contains(CLEAR_KEYS[i]);
+        ViaUi.checkboxDialog(this, "退出时清除数据", "网页存储和 Cookies 需要在“清除数据”中手动确认。",
+                automatic, checked, flags -> {
             java.util.Set<String> set = new java.util.HashSet<>();
-            for (int i = 0; i < keys.length; i++) {
-                if (flags[i]) set.add(keys[i]);
+            for (int i = 0; i < flags.length; i++) {
+                if (flags[i]) set.add(CLEAR_KEYS[i]);
             }
             prefs.setExitClearFlags(set);
         });
@@ -2761,7 +2718,7 @@ public final class BrowserSettingsActivity extends Activity {
     }
 
     private void exportAllData() {
-        String[] names = {"书签", "主页收藏", "历史", "关闭的标签页", "设置", "保存的密码"};
+        String[] names = {"书签", "主页收藏", "历史", "关闭的标签页", "常用设置、脚本和广告规则", "保存的密码"};
         boolean[] checked = {true, true, true, true, true, false};
         ViaUi.checkboxDialog(this, "导出数据", names, checked, values -> {
             pendingExportMask = 0;
@@ -2903,17 +2860,19 @@ public final class BrowserSettingsActivity extends Activity {
         }).show();
     }
 
-    private void showSiteDetailDialog(String host) {
-        String[] options = {"删除网站数据", "删除该网站设定"};
-        ViaUi.radioDialog(this, host + " 的网站设定", options, -1, idx -> {
+    private android.app.Dialog showSiteDetailDialog(String host) {
+        String[] options = {"删除网站数据（暂不可用）", "删除该网站设定"};
+        android.app.Dialog dialog = ViaUi.radioDialog(this, host + " 的网站设定", options, -1, idx -> {
             if (idx == 0) {
-                android.webkit.CookieManager.getInstance().removeAllCookies(null);
-                GlassToast.makeText(this, "已删除", GlassToast.LENGTH_SHORT).show();
+                GlassToast.makeText(this, "暂时无法只清除此网站的数据。为保护其他网站的登录状态，未执行删除。",
+                        GlassToast.LENGTH_LONG).show();
             } else {
                 prefs.resetSiteSettings(host);
                 render(Page.SITE_LIST);
             }
-        }).show();
+        });
+        dialog.show();
+        return dialog;
     }
 
     private void showLayoutDialog(SubtitleUpdater updater) {
@@ -2967,42 +2926,23 @@ public final class BrowserSettingsActivity extends Activity {
         finish();
     }
 
-    private void openHomeCustomize() {
-        startActivity(new Intent(this, BrowserHomeCustomizeActivity.class));
-    }
-
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        int exportMask = pendingExportMask;
+        String exportPassword = pendingExportPassword;
+        if (requestCode == REQ_EXPORT_DATA) {
+            pendingExportMask = 0;
+            pendingExportPassword = null;
+        }
         if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
         Uri uri = data.getData();
         try {
-            if (requestCode == REQ_EXPORT_BOOKMARKS) {
-                try (OutputStream output = getContentResolver().openOutputStream(uri, "wt")) {
-                    if (output == null) throw new java.io.IOException("无法写入文件");
-                    BrowserBackupManager.exportBookmarks(this, output);
-                }
-                GlassToast.makeText(this, "书签已备份", GlassToast.LENGTH_SHORT).show();
+            if (requestCode == REQ_EXPORT_BOOKMARKS || requestCode == REQ_EXPORT_DATA) {
+                BrowserBackupFlow.export(this, uri, requestCode == REQ_EXPORT_BOOKMARKS, exportMask, exportPassword);
             } else if (requestCode == REQ_IMPORT_BOOKMARKS || requestCode == REQ_IMPORT_DATA) {
-                int count;
-                try (InputStream input = getContentResolver().openInputStream(uri)) {
-                    if (input == null) throw new java.io.IOException("无法读取文件");
-                    count = BrowserBackupManager.importBackup(this, input);
-                } catch (IllegalArgumentException passwordRequired) {
-                    if (requestCode != REQ_IMPORT_DATA) throw passwordRequired;
-                    ViaUi.passwordDialog(this, "输入备份密码", "该备份包含保存的密码", password ->
-                            importProtectedBackup(uri, password));
-                    return;
-                }
-                AdBlockRuleLoader.reloadAsync(this);
-                GlassToast.makeText(this, "导入完成" + (count > 0 ? "（" + count + " 条）" : ""), GlassToast.LENGTH_SHORT).show();
-            } else if (requestCode == REQ_EXPORT_DATA) {
-                try (OutputStream output = getContentResolver().openOutputStream(uri, "wt")) {
-                    if (output == null) throw new java.io.IOException("无法写入文件");
-                    BrowserBackupManager.exportBackup(this, output, pendingExportMask, pendingExportPassword);
-                }
-                pendingExportPassword = null;
-                GlassToast.makeText(this, "数据已导出", GlassToast.LENGTH_SHORT).show();
+                BrowserBackupFlow.preview(this, uri, requestCode == REQ_IMPORT_BOOKMARKS,
+                        () -> AdBlockRuleLoader.reloadAsync(this));
             } else if (requestCode == REQ_IMPORT_SCRIPT) {
                 String code;
                 try (InputStream input = getContentResolver().openInputStream(uri)) {
@@ -3035,17 +2975,6 @@ public final class BrowserSettingsActivity extends Activity {
             }
         } catch (Exception error) {
             GlassToast.makeText(this, "操作失败：" + error.getMessage(), GlassToast.LENGTH_LONG).show();
-        }
-    }
-
-    private void importProtectedBackup(Uri uri, String password) {
-        try (InputStream input = getContentResolver().openInputStream(uri)) {
-            if (input == null) throw new java.io.IOException("无法读取文件");
-            int count = BrowserBackupManager.importBackup(this, input, password);
-            AdBlockRuleLoader.reloadAsync(this);
-            GlassToast.makeText(this, "导入完成" + (count > 0 ? "（" + count + " 条）" : ""), GlassToast.LENGTH_SHORT).show();
-        } catch (Exception error) {
-            GlassToast.makeText(this, "操作失败：密码错误或备份已损坏", GlassToast.LENGTH_LONG).show();
         }
     }
 

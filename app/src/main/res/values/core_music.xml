@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="core_music_effect_unavailable">Audio effects are unavailable. Playback is unchanged.</string>
+    <string name="core_music_unavailable">Unavailable</string>
+    <string name="core_music_focus_busy">Audio is in use. Tap play to try again.</string>
+    <string name="core_music_start_failed">Playback could not start.</string>
+    <string name="core_music_preference">Preferred audio quality</string>
+    <string name="core_music_quality_set">Next stream will request %1$s if available.</string>
+    <string name="core_music_song_details">Title: %1$s\nArtist: %2$s\nDuration: %3$s\nPreferred streaming quality: %4$s</string>
+    <string name="core_music_sleep_pass">Stop after one pass, even with repeat one. Shuffle stops after this round.</string>
+    <string name="core_music_kept_count">Kept %1$d records. Check file access or changes.</string>
+    <string name="core_music_save_directory">Cannot write to your music folder. Check file access.</string>
+    <string name="core_music_idle">Not Playing</string>
+</resources>

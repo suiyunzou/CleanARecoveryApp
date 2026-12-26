@@ -179,10 +179,6 @@
         android:icon="@drawable/via_menu_image_mode"
         android:title="@string/via_menu_screenshot" />
     <item
-        android:id="@+id/menu_proxy"
-        android:icon="@drawable/ic_proxy"
-        android:title="@string/via_menu_proxy" />
-    <item
         android:id="@+id/menu_exit"
         android:icon="@drawable/ic_exit"
         android:title="@string/via_menu_exit" />

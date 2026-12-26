@@ -53,6 +53,10 @@ public final class AlgorithmStepAdapter extends RecyclerView.Adapter<AlgorithmSt
         notifyDataSetChanged();
     }
 
+    public int positionOf(Row row) {
+        return rows.indexOf(row);
+    }
+
     public void upsertRow(Row row) {
         for (int i = 0; i < rows.size(); i++) {
             if (rows.get(i).algorithmId.equals(row.algorithmId)) {

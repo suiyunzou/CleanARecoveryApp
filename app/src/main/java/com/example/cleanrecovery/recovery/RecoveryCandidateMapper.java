@@ -14,8 +14,22 @@ public final class RecoveryCandidateMapper {
     private RecoveryCandidateMapper() {
     }
 
+    public static RecoveryItem anyType(RecoveryCandidate candidate) {
+        if (candidate == null) return null;
+        RecoveryType type = typeFromMime(candidate.mimeDetected);
+        if (type == null && isFilesCollectionCandidate(candidate)) type = RecoveryType.DOCUMENT;
+        return type == null ? null : toRecoveryItem(candidate, type);
+    }
+
+    static boolean generatedPath(String path) {
+        if (path == null) return false;
+        String normalized = path.replace('\\', '/').toLowerCase(Locale.ROOT);
+        return normalized.contains("/datarecovery/") || normalized.startsWith("datarecovery/");
+    }
+
     public static RecoveryItem toRecoveryItem(RecoveryCandidate candidate, RecoveryType requestedType) {
-        if (candidate == null || requestedType == null) {
+        if (candidate == null || requestedType == null || generatedPath(candidate.sourceUriOrPath)
+                || generatedPath(candidate.dataPath)) {
             return null;
         }
         RecoveryType type = recoveryTypeFor(candidate, requestedType);
@@ -25,6 +39,13 @@ public final class RecoveryCandidateMapper {
         String path = candidate.sourceUriOrPath == null ? "" : candidate.sourceUriOrPath;
         String name = displayNameFor(candidate, path);
         RecoverySourceKind sourceKind = mapSourceKind(candidate.sourceKind);
+        // A profile can relabel an embedded JPEG as an OEM cache item. It still needs a range reader.
+        if (candidate.label == CandidateLabel.BLOB_EXTRACTED
+                && (sourceKind == RecoverySourceKind.OEM_GALLERY_CACHE
+                    || sourceKind == RecoverySourceKind.KNOWN_CACHE_BLOB)
+                && RecoveryCopier.parseCarvedPath(path) != null) {
+            sourceKind = RecoverySourceKind.CARVED_FROM_KNOWN_BLOB;
+        }
         // All non-visible sources indicate the file was found via recovery heuristics,
         // not as a normally accessible shared-storage file.
         boolean suspectedDeleted = candidate.sourceKind != CandidateSourceKind.VISIBLE_SHARED_FILE;
@@ -44,7 +65,10 @@ public final class RecoveryCandidateMapper {
                 sourceKind,
                 recoverable,
                 candidate.expiresAt,
-                candidate.dataPath
+                candidate.dataPath,
+                (sourceKind == RecoverySourceKind.CARVED_FROM_KNOWN_BLOB
+                        || sourceKind == RecoverySourceKind.ACCESSIBLE_SIGNATURE_MATCH
+                        || "cache_profile_file_reader".equals(candidate.extractionMethod)) ? candidate.sha256 : null
         );
     }
 
@@ -57,9 +81,6 @@ public final class RecoveryCandidateMapper {
         // only surface them under the DOCUMENT scan, never as images.
         if (isFilesCollectionCandidate(candidate)) {
             return requestedType == RecoveryType.DOCUMENT ? RecoveryType.DOCUMENT : null;
-        }
-        if (requestedType == RecoveryType.IMAGE) {
-            return RecoveryType.IMAGE;
         }
         return null;
     }
@@ -115,7 +136,11 @@ public final class RecoveryCandidateMapper {
         if (mime.startsWith("audio/")) {
             return RecoveryType.AUDIO;
         }
-        if (mime.equals("application/pdf") || mime.equals("application/zip")) {
+        if (mime.equals("application/pdf") || mime.equals("application/zip")
+                || mime.startsWith("text/") || mime.equals("application/msword")
+                || mime.startsWith("application/vnd.openxmlformats-officedocument.")
+                || mime.equals("application/vnd.ms-excel") || mime.equals("application/vnd.ms-powerpoint")
+                || mime.startsWith("application/vnd.oasis.opendocument.")) {
             return RecoveryType.DOCUMENT;
         }
         return null;
@@ -138,17 +163,15 @@ public final class RecoveryCandidateMapper {
             return ensureExtension("media_item", candidate.mimeDetected);
         }
         String filePath = path == null ? "" : path;
-        int hashIndex = filePath.indexOf('#');
-        if (hashIndex > 0) {
-            filePath = filePath.substring(0, hashIndex);
+        if (candidate != null && (candidate.sourceKind == CandidateSourceKind.CARVED_FROM_KNOWN_BLOB
+                || candidate.label == CandidateLabel.BLOB_EXTRACTED)) {
+            RecoveryCopier.CarvedSource slice = RecoveryCopier.parseCarvedPath(filePath);
+            if (slice != null) return ensureExtension("carved_" + slice.offset, candidate.mimeDetected);
         }
         if (filePath.isEmpty()) {
             return ensureExtension("recovered_file", candidate.mimeDetected);
         }
         String name = new File(filePath).getName();
-        if (path != null && path.contains("#") && (name.isEmpty() || !name.contains("."))) {
-            return "carved_" + path.substring(path.indexOf('#') + 1) + ".jpg";
-        }
         if (name.isEmpty()) {
             return ensureExtension("recovered_file", candidate.mimeDetected);
         }

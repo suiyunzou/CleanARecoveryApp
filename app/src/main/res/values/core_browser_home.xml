@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="core_browser_search_prompt">搜索或输入网址</string>
+    <string name="core_browser_shortcut_offline">离线</string>
+    <string name="core_browser_history_description">历史记录</string>
+    <string name="core_browser_private_on">开启隐身浏览</string>
+    <string name="core_browser_private_off">退出隐身浏览</string>
+    <string name="core_browser_download_center">下载中心</string>
+    <string name="core_browser_quick_access">快速访问</string>
+    <string name="core_browser_favorites">个人收藏</string>
+    <string name="core_browser_protection">隐私保护</string>
+    <string name="core_browser_blocking_on">广告拦截已开启</string>
+    <string name="core_browser_blocking_off">广告拦截已关闭</string>
+    <string name="core_browser_blocked">累计拦截 %1$d 次广告请求</string>
+    <string name="core_browser_block_rules">管理拦截规则</string>
+    <string name="core_browser_site_name">名称（选填）</string>
+    <string name="core_browser_site_url">网址</string>
+    <string name="core_browser_invalid_url">请输入有效的网址</string>
+</resources>

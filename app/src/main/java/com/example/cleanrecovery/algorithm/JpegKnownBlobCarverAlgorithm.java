@@ -28,8 +28,7 @@ import java.util.Set;
 public final class JpegKnownBlobCarverAlgorithm implements RecoveryAlgorithm {
     public static final String ID = "jpeg_known_blob_carver";
 
-    // Containers smaller than this rarely embed a recoverable JPEG; larger than
-    // this is too costly to read fully into memory during a phone-side scan.
+    // Keep an I/O budget for the experimental sweep over unrelated containers.
     private static final long MIN_CONTAINER_BYTES = 64L * 1024L;
     private static final long MAX_CONTAINER_BYTES = 64L * 1024L * 1024L;
     private static final int MAX_CONTAINERS = 2_000;
@@ -132,6 +131,11 @@ public final class JpegKnownBlobCarverAlgorithm implements RecoveryAlgorithm {
                 }
 
                 @Override
+                public void onLimitReached() {
+                    callback.onAlgorithmEvent(AlgorithmEvent.partial(ID));
+                }
+
+                @Override
                 public boolean isCancelled() {
                     return callback.isCancelled();
                 }
@@ -140,9 +144,12 @@ public final class JpegKnownBlobCarverAlgorithm implements RecoveryAlgorithm {
                 if (callback.isCancelled()) {
                     return;
                 }
-                callback.onCandidate(candidate);
+                // A standalone image with an unknown extension is not an embedded remnant.
+                if (candidate.extractionOffsetStart != 0 || candidate.byteLength != file.length()) {
+                    callback.onCandidate(candidate);
+                }
             }
-        } catch (IOException | OutOfMemoryError ignored) {
+        } catch (IOException | SecurityException ignored) {
             // Oversized or unreadable container — skip and keep scanning.
         }
     }
@@ -161,7 +168,11 @@ public final class JpegKnownBlobCarverAlgorithm implements RecoveryAlgorithm {
             return false;
         }
         // Standalone media/documents are surfaced by other algorithms.
-        return !STANDALONE_EXTENSIONS.contains(extensionOf(file.getName()));
+        return !isStandaloneName(file.getName());
+    }
+
+    static boolean isStandaloneName(String name) {
+        return STANDALONE_EXTENSIONS.contains(extensionOf(name));
     }
 
     private static String extensionOf(String name) {

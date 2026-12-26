@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="download_draft_waiting">新链接已存为草稿，完成或取消当前批次后可解析。</string>
+    <string name="download_draft_ready">草稿已保留，可点击解析链接。</string>
+    <string name="download_draft_failed">草稿未能保存到磁盘，请保留新链接。</string>
+    <string name="download_draft_read_failed">无法读取新链接草稿。</string>
+    <string name="download_paused_no_choice">暂停任务缺少可用格式，已保留断点。</string>
+    <string name="download_retry_pending">已保留未完成的文件，点击继续可重试，取消将放弃本批断点。</string>
+</resources>

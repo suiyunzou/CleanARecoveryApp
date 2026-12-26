@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="core_publication_previous_quality">已恢复上次下载的歌曲（%1$s），本次所选的 %2$s 版本未下载。</string>
+    <string name="core_publication_unknown_quality">音质未知</string>
+</resources>

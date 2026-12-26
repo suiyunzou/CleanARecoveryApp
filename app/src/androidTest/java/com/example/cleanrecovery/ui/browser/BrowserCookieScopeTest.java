@@ -59,7 +59,7 @@ public class BrowserCookieScopeTest {
                 BrowserCookies.hostScope(context, "https://co.uk/"));
     }
 
-    @Test public void capturedPageDeletionRemovesStoredOtherPathsAndParentHostsButKeepsSiblingSites() throws Exception {
+    @Test public void capturedPageCannotDeleteParentDomainOrOtherSiteData() throws Exception {
         SharedPreferences storage = instrumentation.getTargetContext().getSharedPreferences("via_browser_prefs", 0);
         Map<String,Object> original = snapshot(storage);
         BrowserPrefs prefs = new BrowserPrefs(instrumentation.getTargetContext());
@@ -99,19 +99,13 @@ public class BrowserCookieScopeTest {
                 show.setAccessible(true); return (AlertDialog) show.invoke(active, page);
             });
             AlertDialog shown = dialog;
-            instrumentation.getUiAutomation().executeAndWaitForEvent(
-                    () -> instrumentation.runOnMainSync(() -> assertTrue(shown.getButton(AlertDialog.BUTTON_NEUTRAL).performClick())),
-                    event -> event.getEventType() == android.view.accessibility.AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED
-                            && event.getText().toString().contains("已置空 " + host + " 的 Cookies"), 5000);
-            long end = System.currentTimeMillis() + 5000;
-            while (cookies.getCookie(page) != null && !cookies.getCookie(page).isEmpty() && System.currentTimeMillis() < end) Thread.sleep(25);
-            assertTrue("The captured URL must stop exposing its cookie header", cookies.getCookie(page) == null || cookies.getCookie(page).isEmpty());
-            while (storedCount(removedHosts) != 0 && System.currentTimeMillis() < end) Thread.sleep(25);
-            assertEquals("Via's deletion scope includes stored other paths and ancestor host-only cookies", 0, storedCount(removedHosts));
-            assertTrue("Sibling host-only cookies must survive", cookies.getCookie("https://" + sibling + "/").contains("scope_sibling=keep"));
-            assertTrue("Unrelated site cookies must survive", cookies.getCookie("https://" + unrelated + "/").contains("scope_unrelated=keep"));
-            assertEquals("Only this operation's host scope may be deleted", 2, storedCount(new String[]{sibling, unrelated}));
-            assertEquals("Match the installed Via action label", "删除", main(() -> shown.getButton(AlertDialog.BUTTON_NEUTRAL).getText().toString()));
+            main(() -> {
+                android.widget.Button action = shown.getButton(AlertDialog.BUTTON_NEUTRAL);
+                assertTrue("No destructive per-site button", action == null || !action.isShown());
+                return null;
+            });
+            assertEquals("Neither the page nor its parent may be cleared", 5, storedCount(removedHosts));
+            assertEquals(2, storedCount(new String[]{sibling, unrelated}));
         } finally {
             try {
                 if (dialog != null) { AlertDialog closing = dialog; main(() -> { closing.dismiss(); return null; }); }

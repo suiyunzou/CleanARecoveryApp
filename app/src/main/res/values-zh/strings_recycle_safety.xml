@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="recycle_operation_busy">文件操作尚未完成</string>
+    <string name="recycle_no_capacity">回收站容量或磁盘空间不足，超限原件已保留</string>
+    <string name="recycle_not_completed">请检查权限、文件变化或存储位置，仅支持同一存储卷的文件和空文件夹入箱</string>
+    <string name="recycle_partial">%1$d 项未完成。%2$s</string>
+    <string name="recycle_undo_skipped">%1$d 项无法安全撤销，请检查文件或回收站</string>
+    <string name="recycle_nothing_to_clear">没有可安全清空的条目</string>
+    <string name="recycle_confirm_count">永久删除列表中的 %1$d 项？新增、已变化或待核实的条目将保留。</string>
+    <string name="recycle_clear_skipped">部分条目已变化或无法删除，请查看列表</string>
+    <string name="recycle_offer_export">原位置已被占用、不可用或条目已变化。尝试另存一份到 Recovered 目录？</string>
+    <string name="recycle_export">另存副本</string>
+    <string name="recycle_exported">副本已保存到 %1$s，回收站条目已保留</string>
+    <string name="recycle_pending">条目待核实，请另存副本后检查内容</string>
+    <string name="recycle_expiry">到期时间 %1$s</string>
+    <string name="recycle_incomplete_entry">操作未完成，没有可核实的副本，请检查原位置。</string>
+    <string name="recycle_unverified">内容未核实</string>
+    <string name="recycle_confirm_unverified">操作记录中断或损坏，现有的 %1$s 数据可能不完整，也可能与原件不符。是否将现有内容另存为 Recovered 目录下的独立 .bin 文件？回收站条目将保留。</string>
+    <string name="recycle_unverified_exported">未核实的内容已另存到 %1$s，原条目已保留。</string>
+</resources>

@@ -99,6 +99,25 @@ public class PlaybackQueueTest {
         assertTrue(queue.isPending(1)); assertTrue(queue.isPending(2));
     }
 
+    @Test public void sleepPassHonorsPendingTracksAndDoesNotWrapShuffle() {
+        start();
+        assertFalse(queue.atEndOfPass(true));
+        queue.next(true, false);
+        assertFalse(queue.atEndOfPass(true));
+        queue.next(true, false);
+        assertTrue(queue.atEndOfPass(true));
+        queue.previous(true);
+        assertFalse(queue.atEndOfPass(true));
+        queue.next(true, false);
+        assertTrue(queue.atEndOfPass(true));
+        queue.select(2);
+        assertTrue(queue.atEndOfPass(false));
+        queue.insertNext(Collections.singletonList(x));
+        assertFalse(queue.atEndOfPass(false));
+        queue.next(false, false);
+        assertTrue(queue.atEndOfPass(false));
+    }
+
     @Test public void sequentialWrapsAtTheEnd() {
         start(); queue.select(2); queue.next(false, false);
         assertSame(a, queue.current());

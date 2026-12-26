@@ -1,30 +1,105 @@
 package com.example.cleanrecovery.update;
 
-import android.app.*;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.Application;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
 import android.os.Bundle;
 import android.os.Handler;
-import android.content.Intent;
-import com.example.cleanrecovery.ui.activity.AppUpdateActivity;
+import android.os.Looper;
 
-/** Foreground, once-a-day checks avoid an unnecessary permanent background service. */
+import com.example.cleanrecovery.music.ui.MusicHomeActivity;
+import com.example.cleanrecovery.ui.activity.AppUpdateActivity;
+import com.example.cleanrecovery.ui.activity.BrowserActivity;
+import com.example.cleanrecovery.ui.activity.MainActivity;
+
+import java.lang.ref.WeakReference;
+
+/** Check only after a landing page has settled. Never carry an update dialog across navigation. */
 public final class AutomaticUpdateChecks implements Application.ActivityLifecycleCallbacks {
-    private boolean running; private java.lang.ref.WeakReference<Activity> resumed=new java.lang.ref.WeakReference<>(null);
-    public static void initialize(Application app){app.registerActivityLifecycleCallbacks(new AutomaticUpdateChecks());}
-    @Override public void onActivityResumed(Activity a){
-        resumed=new java.lang.ref.WeakReference<>(a);
-        if(a instanceof AppUpdateActivity||!GitHubUpdates.prefs(a).getBoolean("automatic",true)||running)return;
-        // Only stable landing pages, never camera, permission or onboarding screens.
-        String name=a.getClass().getSimpleName();if(!name.equals("BrowserActivity")&&!name.equals("MainActivity")&&!name.equals("MusicHomeActivity"))return;
-        long now=System.currentTimeMillis(),last=GitHubUpdates.prefs(a).getLong("last_check",0);if(now>=last&&now-last<24*60*60*1000L)return;
-        running=true;GitHubUpdates.prefs(a).edit().putLong("last_check",now).apply();
-        android.content.Context context=a.getApplicationContext();
-        new Thread(()->{GitHubUpdates.Release found=null;try{GitHubUpdates.Release r=GitHubUpdates.check();if(r.code>GitHubUpdates.installedCode(context))found=r;}catch(Exception ignored){}
-            GitHubUpdates.Release result=found;new Handler(android.os.Looper.getMainLooper()).post(()->{running=false;Activity current=resumed.get();if(result==null||current==null||current.isFinishing()||current.isDestroyed()||current instanceof AppUpdateActivity||!GitHubUpdates.prefs(context).getBoolean("automatic",true))return;
-                String currentName=current.getClass().getSimpleName();
-                if(!currentName.equals("BrowserActivity")&&!currentName.equals("MainActivity")&&!currentName.equals("MusicHomeActivity"))return;
-                new AlertDialog.Builder(current).setTitle("发现新版本 "+result.name).setMessage("有可用更新，是否查看更新说明？").setNegativeButton("稍后",null).setPositiveButton("查看更新",(d,w)->current.startActivity(new Intent(current,AppUpdateActivity.class))).show();});
-        },"github-update-check").start();
+    private static final long SETTLE_MS = 4_000L;
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private WeakReference<Activity> resumed = new WeakReference<>(null);
+    private boolean running;
+    private long visit;
+    private AlertDialog prompt;
+    private final Runnable attempt = this::checkIfDue;
+
+    public static void initialize(Application app) {
+        app.registerActivityLifecycleCallbacks(new AutomaticUpdateChecks());
     }
-    @Override public void onActivityPaused(Activity a){if(resumed.get()==a)resumed.clear();}
-    @Override public void onActivityCreated(Activity a,Bundle b){} @Override public void onActivityStarted(Activity a){} @Override public void onActivityStopped(Activity a){} @Override public void onActivitySaveInstanceState(Activity a,Bundle b){} @Override public void onActivityDestroyed(Activity a){}
+
+    private static boolean landing(Activity page) {
+        if (!(page instanceof BrowserActivity || page instanceof MainActivity || page instanceof MusicHomeActivity))
+            return false;
+        Intent intent = page.getIntent();
+        return intent == null || intent.getData() == null && !Intent.ACTION_SEND.equals(intent.getAction())
+                && !Intent.ACTION_VIEW.equals(intent.getAction());
+    }
+
+    private boolean eligible(Activity page) {
+        return page != null && landing(page) && !page.isFinishing() && !page.isDestroyed()
+                && page.hasWindowFocus() && GitHubUpdates.prefs(page).getBoolean("automatic", true);
+    }
+
+    @Override public void onActivityResumed(Activity page) {
+        main.removeCallbacks(attempt);
+        visit++;
+        resumed = new WeakReference<>(page);
+        if (landing(page) && GitHubUpdates.prefs(page).getBoolean("automatic", true))
+            main.postDelayed(attempt, SETTLE_MS);
+    }
+
+    private void checkIfDue() {
+        Activity page = resumed.get();
+        if (running || !eligible(page)) return;
+        Context context = page.getApplicationContext();
+        SharedPreferences prefs = GitHubUpdates.prefs(context);
+        if (!UpdateSchedule.due(System.currentTimeMillis(), prefs.getLong("last_success", 0),
+                prefs.getLong("last_failure", 0), prefs.getLong("last_check", 0))) return;
+        running = true;
+        long origin = visit;
+        new Thread(() -> {
+            GitHubUpdates.Release available = null;
+            try {
+                GitHubUpdates.Release release = GitHubUpdates.check();
+                if (release.code > GitHubUpdates.installedCode(context)) available = release;
+                long now = System.currentTimeMillis();
+                prefs.edit().putLong("last_success", now).putLong("last_check", now).remove("last_failure").apply();
+            } catch (Exception unavailable) {
+                prefs.edit().putLong("last_failure", System.currentTimeMillis()).apply();
+            } finally {
+                GitHubUpdates.Release result = available;
+                main.post(() -> completed(origin, result));
+            }
+        }, "github-update-check").start();
+    }
+
+    private void completed(long origin, GitHubUpdates.Release result) {
+        running = false;
+        Activity page = resumed.get();
+        if (result == null || origin != visit || !eligible(page)) return;
+        prompt = new AlertDialog.Builder(page).setTitle("发现新版本 " + result.name)
+                .setMessage("是否查看更新说明？").setNegativeButton("稍后", null)
+                .setPositiveButton("查看更新", (dialog, which) ->
+                        page.startActivity(new Intent(page, AppUpdateActivity.class))).create();
+        prompt.setOnDismissListener(dialog -> { if (prompt == dialog) prompt = null; });
+        prompt.show();
+    }
+
+    @Override public void onActivityPaused(Activity page) {
+        if (resumed.get() != page) return;
+        main.removeCallbacks(attempt);
+        resumed.clear();
+        visit++;
+        if (prompt != null) prompt.dismiss();
+    }
+
+    @Override public void onActivityCreated(Activity page, Bundle saved) {}
+    @Override public void onActivityStarted(Activity page) {}
+    @Override public void onActivityStopped(Activity page) {}
+    @Override public void onActivitySaveInstanceState(Activity page, Bundle out) {}
+    @Override public void onActivityDestroyed(Activity page) {}
 }

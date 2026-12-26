@@ -10,34 +10,32 @@
     <!-- Toolbar -->
     <LinearLayout
         android:layout_width="match_parent"
-        android:layout_height="@dimen/toolbar_height"
+        android:layout_height="wrap_content"
+        android:minHeight="52dp"
         android:gravity="center_vertical"
         android:orientation="horizontal"
-        android:paddingHorizontal="@dimen/space_md">
+        android:paddingHorizontal="4dp">
 
         <ImageButton
-            android:id="@+id/music_back_button"
-            android:layout_width="40dp"
-            android:layout_height="40dp"
-            android:background="@drawable/bg_icon_button"
-            android:contentDescription="@string/button_back"
-            android:src="@drawable/ic_back" />
+            android:id="@+id/core_nav_open"
+            style="@style/CoreDrawerIcon"
+            android:tint="@color/text_primary" />
 
         <TextView
             android:id="@+id/music_title"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginStart="@dimen/space_sm"
+            android:layout_marginStart="4dp"
             android:layout_weight="1"
             android:text="@string/music_home_title"
             android:textColor="@color/text_primary"
-            android:textSize="17sp"
+            android:textSize="24sp"
             android:textStyle="bold" />
 
         <ImageButton
             android:id="@+id/music_home_login_button"
-            android:layout_width="40dp"
-            android:layout_height="40dp"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
             android:background="@drawable/bg_icon_button"
             android:contentDescription="@string/music_login"
             android:src="@drawable/ic_user"
@@ -82,45 +80,49 @@
 
         <TextView
             android:id="@+id/music_chip_rec"
-            android:layout_width="wrap_content"
-            android:layout_height="34dp"
-            android:background="@drawable/bg_chip_active"
+            android:layout_width="0dp"
+            android:layout_weight="1"
+            android:layout_height="48dp"
+            android:background="@drawable/core_music_section"
             android:clickable="true"
             android:focusable="true"
             android:gravity="center"
-            android:paddingHorizontal="15dp"
+            android:maxLines="1"
+            android:ellipsize="end"
             android:text="@string/music_tab_recommend"
-            android:textColor="@color/text_on_primary"
-            android:textSize="12.5sp"
+            android:textColor="@color/text_primary"
+            android:textSize="15sp"
             android:textStyle="bold" />
 
         <TextView
             android:id="@+id/music_chip_remote"
-            android:layout_width="wrap_content"
-            android:layout_height="34dp"
-            android:layout_marginStart="@dimen/space_sm"
-            android:background="@drawable/bg_chip_inactive"
+            android:layout_width="0dp"
+            android:layout_weight="1"
+            android:layout_height="48dp"
+            android:background="@drawable/core_music_section"
             android:clickable="true"
             android:focusable="true"
             android:gravity="center"
-            android:paddingHorizontal="15dp"
+            android:maxLines="1"
+            android:ellipsize="end"
             android:text="@string/music_tab_remote"
             android:textColor="@color/text_secondary"
-            android:textSize="12.5sp" />
+            android:textSize="15sp" />
 
         <TextView
             android:id="@+id/music_chip_playlist"
-            android:layout_width="wrap_content"
-            android:layout_height="34dp"
-            android:layout_marginStart="@dimen/space_sm"
-            android:background="@drawable/bg_chip_inactive"
+            android:layout_width="0dp"
+            android:layout_weight="1"
+            android:layout_height="48dp"
+            android:background="@drawable/core_music_section"
             android:clickable="true"
             android:focusable="true"
             android:gravity="center"
-            android:paddingHorizontal="15dp"
+            android:maxLines="1"
+            android:ellipsize="end"
             android:text="@string/music_tab_playlists"
             android:textColor="@color/text_secondary"
-            android:textSize="12.5sp" />
+            android:textSize="15sp" />
     </LinearLayout>
 
     <ScrollView
@@ -133,7 +135,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="vertical"
-            android:paddingBottom="@dimen/music_mini_player_height">
+            android:paddingBottom="@dimen/space_lg">
 
             <!-- Recommendations -->
             <TextView
@@ -191,7 +193,6 @@
         </LinearLayout>
     </ScrollView>
 
-    <!-- Mini player stub (replaced by include at runtime) - always visible -->
     <FrameLayout
         android:id="@+id/mini_player_stub"
         android:layout_width="match_parent"
